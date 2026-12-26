@@ -34,7 +34,7 @@
 //                               a relative pointer; key contents are then NOT logged (the login password), only counted
 //   piano-keyboard-stop=N       stop before step N (2: the read-only survey alone)
 //   piano-keyboard-trace=1      level 2 logs report contents too
-//   piano-keyboard-halfbit=US   I2C half-bit time (default 2 us; 1..50)        piano-keyboard-poll=MS  edge polling (default 4)
+//   piano-keyboard-halfbit=US   I2C half-bit time (default 1 us; 1..50)        piano-keyboard-poll=MS  edge polling (default 4)
 //   piano-keyboard-rails=0      no RPMh votes (the rails as the boot stages left them)
 //   piano-keyboard-touchpad=V   the touchpad command's value on attach (default 1; 2: not sent)
 //   piano-keyboard-backlight=P  backlight 0..100 sent on attach (default 50: a visible sign that commands reach the cover; >100 none)
@@ -754,11 +754,14 @@ class PianoKeyboard : public IOService {
   pianobacklight::KeyWatch fBrightness;
   uint32_t fStatusChanges = 0, fStateChanges = 0;
   uint8_t fFrame[kFrameBytes];
+  uint8_t fLastGoodFrame[kFrameBytes] = {};
+  bool fHaveLastGoodFrame = false;
+  bool fDrainingUnblank = false;
   uint8_t fWire[kDataWire];
   // serving state (the thread's own)
   bool fAttached = false, fTouchSeen = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
   uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0;
-  uint32_t fReads = 0, fFrames = 0, fEmpty = 0, fReadErrors = 0, fBadFrames = 0, fEdges = 0, fCommands = 0, fCommandErrors = 0;
+  uint32_t fReads = 0, fFrames = 0, fEmpty = 0, fReadErrors = 0, fBadFrames = 0, fDupFrames = 0, fEdges = 0, fCommands = 0, fCommandErrors = 0;
   uint32_t fKeys = 0, fConsumer = 0, fTouch = 0, fMouse = 0, fVendor = 0, fAccel = 0, fAuth = 0, fAttaches = 0, fSent = 0, fSendErrors = 0;
   uint32_t fConsecutiveErrors = 0, fRawLogged = 0, fEmptyLogged = 0, fLevelReads = 0, fIrqHigh = 0, fPolls = 0;
   uint32_t fAcks = 0, fStates = 0, fPointerSent = 0, fSumBad = 0, fMtSent = 0, fMtErrors = 0;
@@ -769,7 +772,7 @@ class PianoKeyboard : public IOService {
   bool fClickpadFallbackActive = false;
   bool fServePrioElevated = false;
   bool fQuiesceLogged = false;
-  uint32_t fMtContactFrames = 0, fMtLastRawLen = 0, fMtLastReportLen = 0;
+  uint32_t fMtContactFrames = 0, fMtCoalesced = 0, fMtLastRawLen = 0, fMtLastReportLen = 0;
   uint64_t fMtTelemetryNextMs = 0;
   uint8_t fMtLastRaw[kTouchpadBytes] = {};
   uint8_t fMtLastReport[pianokeyboard::mt2::kMaxReportBytes] = {};
@@ -811,14 +814,15 @@ class PianoKeyboard : public IOService {
   void armIrq();
   bool publish();
   void serve();
-  bool readFrame();
+  bool readFrame(bool speculative = false);
   void dispatch(const Report &r);
   void coverAttached(bool on, const char *why);
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what);
   void authAnswer(const Report &r);
   IOReturn send(Kind kind, const uint8_t *bytes, unsigned length);
+  IOReturn sendWithTime(Kind kind, const uint8_t *bytes, unsigned length, uint64_t tsUs);
   bool deliverMt2Report(const uint8_t *bytes, uint32_t length, uint64_t tsUs);
-  IOReturn sendClickpadButton(uint32_t mask);
+  IOReturn sendClickpadButton(uint32_t mask, uint64_t tsUs = 0);
   void resetClickpad(const char *why);
   void deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, unsigned count, uint64_t nowUs);
   void processTouchpadMt2(const Report &r, uint64_t frameUs, pianokeyboard::mt2::TpFrame *batch, unsigned &batchCount, unsigned cap);
@@ -1447,11 +1451,18 @@ static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA8
 
 IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
 {
+  return sendWithTime(kind, bytes, length, 0ull);
+}
+
+IOReturn PianoKeyboard::sendWithTime(Kind kind, const uint8_t *bytes, unsigned length, uint64_t tsUs)
+{
   PianoKeyboardHID *hid = kind == Kind::keyboard ? fHid[0] : (kind == Kind::pointer ? fHid[2] : fHid[1]);
   if (!hid) return kIOReturnNotReady;
   gPerfInput.notify(kind == Kind::keyboard ? pianoperf::kKeyboard : pianoperf::kPointer);
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
-  const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
+  const IOReturn rc = !report ? kIOReturnNoMemory
+                              : (tsUs ? hid->handleReportWithTime(absTimeForUs(tsUs), report, kIOHIDReportTypeInput, 0)
+                                      : hid->handleReport(report));
   OSSafeReleaseNULL(report);
   ++fSent;
   if (rc == kIOReturnSuccess) gGpuBoost.note();
@@ -1484,12 +1495,14 @@ void PianoKeyboard::publishMt2Telemetry()
     setProperty("piano-keyboard-mt-gets", uint64_t(__atomic_load_n(&hid->fFeatureGets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-sets", uint64_t(__atomic_load_n(&hid->fFeatureSets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-fails", uint64_t(__atomic_load_n(&hid->fFeatureFailures, __ATOMIC_RELAXED)), 32);
-    setProperty("piano-keyboard-mt-dups", 0ull, 32);
+    setProperty("piano-keyboard-mt-dups", uint64_t(st.duplicateIds + fDupFrames), 32);
     setProperty("piano-keyboard-mt-bumped", uint64_t(st.timestampBumps), 32);
-    setProperty("piano-keyboard-mt-coalesced", 0ull, 32);
+    setProperty("piano-keyboard-mt-coalesced", uint64_t(fMtCoalesced), 32);
     setProperty("piano-keyboard-mt-jumps", uint64_t(st.jumps), 32);
     setProperty("piano-keyboard-mt-ticks", uint64_t(st.tickFrames), 32);
     setProperty("piano-keyboard-mt-oor", uint64_t(st.oorDropped), 32);
+    setProperty("piano-keyboard-mt-watchdog", uint64_t(st.watchdogReleases), 32);
+    setProperty("piano-keyboard-mt-invalid-cnt", uint64_t(fMtAssembler.invalidCounts()), 32);
     setProperty("piano-keyboard-mt-last-ts", uint64_t(fMtEncoder.lastTs21()), 64);
   }
   publishI2cRecoveryTelemetry();
@@ -1572,49 +1585,58 @@ bool PianoKeyboard::deliverMt2Report(const uint8_t *bytes, uint32_t length, uint
   return false;
 }
 
-IOReturn PianoKeyboard::sendClickpadButton(uint32_t mask)
+IOReturn PianoKeyboard::sendClickpadButton(uint32_t mask, uint64_t tsUs)
 {
   if (!fHid[2]) return kIOReturnNotReady;
   uint8_t ptr[kPointerBytes];
   pianokeyboard::clickpad::encodeButtonReport(mask, ptr);
-  const IOReturn rc = send(Kind::pointer, ptr, sizeof ptr);
+  const IOReturn rc = sendWithTime(Kind::pointer, ptr, sizeof ptr, tsUs);
   fClickpadLastErr = rc;
-  if (rc != kIOReturnSuccess) ++fClickpadErrors;
-  if (++fClickpadLogs <= 5 || rc != kIOReturnSuccess)
-    note("clickpad: companion pointer button mask=%#x -> %s (%#x)", mask, rc == kIOReturnSuccess ? "ok" : "FAILED", rc);
+  if (rc != kIOReturnSuccess) {
+    ++fClickpadErrors;
+    if (fClickpadErrors <= 5 || fClickpadErrors % 100 == 0)
+      note("clickpad: companion pointer button mask=%#x -> FAILED (%#x, %u errors)", mask, rc, fClickpadErrors);
+  } else if (++fClickpadLogs <= 5) {
+    note("clickpad: companion pointer button mask=%#x -> ok (0)", mask);
+  }
   return rc;
 }
 
 void PianoKeyboard::resetClickpad(const char *why)
 {
-  const bool active = fClickpad.forwarded() != 0u;
+  const bool active = fClickpad.forwarded() != 0u || fClickpad.releasePending();
   fClickpadFallbackActive = false;
-  fClickpad.reset([this](uint32_t mask) { (void)sendClickpadButton(mask); });
-  if (active) note("clickpad: released button (%s)", why);
+  const uint64_t t = nowUs();
+  fClickpad.reset([this, t](uint32_t mask) { return sendClickpadButton(mask, t) == kIOReturnSuccess; });
+  if (active) note("clickpad: released button (%s%s)", why, fClickpad.releasePending() ? "; retry pending" : "");
 }
 
 void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, unsigned count, uint64_t nowUsVal)
 {
   if (!count || !mt2Enabled()) return;
-  uint64_t tsUs[24] = {};
   if (count > 24) count = 24;
+  // Counts intra-frame multi-report packets (WN8030 can pack 2x 0x19 reports in one 68B I2C read; 0 ms driver hold).
+  if (count > 1u) fMtCoalesced += count - 1u;
+  uint64_t tsUs[24] = {};
   fMtPacer.pace(count, nowUsVal, tsUs);
   for (unsigned i = 0; i < count; ++i) {
     pianokeyboard::mt2::TpFrame mtFrame = frames[i];
+    const uint32_t phys = frames[i].buttons & 3u;
     if (fHid[2]) {
-      const uint32_t phys = frames[i].buttons & 3u;
       if (phys && !fClickpad.pressed()) ++fClickpadRawPresses;
       const bool enabled = __atomic_load_n(&gClickpadMode, __ATOMIC_ACQUIRE) != 0u;
-      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], gArgs.resting != 0u);
+      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], gArgs.resting != 0u, (gArgs.invert & 2) != 0);
       const uint32_t prevPtr = fClickpad.stats().pointerDispatches;
       bool companionFailed = false;
-      const uint32_t mtMask = fClickpad.frame(phys, confident, enabled, [this, &companionFailed](uint32_t mask) {
-        if (sendClickpadButton(mask) != kIOReturnSuccess) {
+      const uint64_t reportUs = tsUs[i];
+      const uint32_t mtMask = fClickpad.frame(phys, confident, enabled, [this, reportUs, &companionFailed](uint32_t mask) {
+        if (sendClickpadButton(mask, reportUs) != kIOReturnSuccess) {
           companionFailed = true;
           if (mask != 0u) fClickpadFallbackActive = true;
-        } else if (mask != 0u) {
-          fClickpadFallbackActive = false;
+          return false;
         }
+        if (mask != 0u) fClickpadFallbackActive = false;
+        return true;
       });
       if (phys == 0u) fClickpadFallbackActive = false;
       if (companionFailed) ++fClickpadFallbacks;
@@ -1642,8 +1664,13 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
 
 void PianoKeyboard::tickMt2()
 {
-  if (!gArgs.mt2 || !mt2Enabled() || !fMtEncoder.needsTick()) return;
+  if (!gArgs.mt2) return;
+  syncMt2Mode();
   const uint64_t t = nowUs();
+  if (fHid[2] && fClickpad.releasePending()) {
+    (void)fClickpad.retryRelease([this, t](uint32_t mask) { return sendClickpadButton(mask, t) == kIOReturnSuccess; });
+  }
+  if (!mt2Enabled() || !fMtEncoder.needsTick()) return;
   uint8_t rep[pianokeyboard::mt2::kMaxReportBytes] = {};
   const uint32_t len = fMtEncoder.tick(t, rep);
   if (len) {
@@ -1702,6 +1729,7 @@ bool PianoKeyboard::mt2Enabled()
 
 void PianoKeyboard::releaseAll()
 {
+  fHaveLastGoodFrame = false;
   const uint8_t keyboard[kKeyboardBytes] = {kIdKeyboard}, consumer[kConsumerBytes] = {kIdConsumer};
   send(Kind::keyboard, keyboard, sizeof keyboard);
   send(Kind::keyboard, consumer, sizeof consumer);
@@ -1781,6 +1809,7 @@ void PianoKeyboard::coverAttached(bool on, const char *why)
   setProperty("piano-keyboard-attached", uint64_t(on ? 1 : 0), 32);
   published("piano-keyboard-attached");
   if (!on) {
+    fHaveLastGoodFrame = false;
     resetClickpad("cover detached");
     fBacklight.detach();
     return;
@@ -1793,7 +1822,7 @@ void PianoKeyboard::coverAttached(bool on, const char *why)
   fKeepaliveMs = nowMs() + 12000;
 }
 
-bool PianoKeyboard::readFrame()
+bool PianoKeyboard::readFrame(bool speculative)
 {
   if (fI2cRecovery.isQuiesced()) return false;
   const uint8_t reg = kRegRuntime;
@@ -1819,12 +1848,19 @@ bool PianoKeyboard::readFrame()
     ++fReadErrors;
     if (++fConsecutiveErrors <= 5 || fReadErrors % 100 == 0) note("frame read %u: %s (%u errors)", fReads, i2cName(r), fReadErrors);
     if (r == I2c::busBusy || r == I2c::stretchTimeout) (void)fBus.recover();
+    fMtAssembler.reset();
+    fMtEncoder.notePacketLoss(nowUs());
     handleI2cRecovery(now);
     return false;
   }
   fConsecutiveErrors = 0;
   fI2cRecovery.onHealthy(now);
   fQuiesceLogged = false;
+  if (speculative && fHaveLastGoodFrame && frameBytesEqual(fFrame, fLastGoodFrame)) {
+    ++fDupFrames;
+    ++fEmpty;
+    return false;
+  }
   Report reports[24];
   unsigned count = 0;
   const Frame f = unpackFrame(fFrame, reports, 24, &count);
@@ -1851,26 +1887,44 @@ bool PianoKeyboard::readFrame()
   }
   const bool sumOk = frameSumOk(fFrame);
   if (!sumOk && (++fSumBad <= 5 || fSumBad % 100 == 0))
-    note("frame %u: trailer checksum %#04x, the bytes sum to %#04x (%u mismatches; dropping touchpad)", fReads, fFrame[kFrameBytes - 1],
+    note("frame %u: trailer checksum %#04x, the bytes sum to %#04x (%u mismatches; dropping frame)", fReads, fFrame[kFrameBytes - 1],
          sum8(fFrame + 2, kFrameBytes - 3), fSumBad);
-  if (f != Frame::reports) {
+  const bool payloadsOk = (f == Frame::reports) && validFramePayloads(reports, count);
+  if (f != Frame::reports || !payloadsOk) {
     if (++fBadFrames <= 20 || fBadFrames % 100 == 0)
-      note("frame %u: %s (%u reports before it): %s", fReads, frameName(f), count, hex(fFrame, show && !secret ? 24 : 3, line, sizeof line));
+      note("frame %u: %s (%u reports before it): %s", fReads, f != Frame::reports ? frameName(f) : "invalid report payload",
+           count, hex(fFrame, show && !secret ? 24 : 3, line, sizeof line));
   }
+  // Atomic frame acceptance (SunUEFI PianoPogoReport.c / CoverFixture policy): reject the entire frame on
+  // structural error, trailer checksum mismatch, or invalid sub-report payload, and reset any in-flight tail.
+  if (f != Frame::reports || !sumOk || !payloadsOk) {
+    fHalfBit.resetHealthyStreak();
+    fMtAssembler.reset();
+    fMtEncoder.notePacketLoss(nowUs());
+    return false;
+  }
+  if (fHalfBit.onHealthy()) {
+    fBus.setHalfUs(fHalfBit.currentUs());
+    setProperty("piano-keyboard-halfbit", uint64_t(fHalfBit.currentUs()), 32);
+    note("i2c: adaptive half-bit recovered -> %u us (recovery #%u)", fHalfBit.currentUs(), fHalfBit.recoveries());
+  }
+  memcpy(fLastGoodFrame, fFrame, kFrameBytes);
+  fHaveLastGoodFrame = true;
   ++fFrames;
+  // Sample live wall-clock time post-I2C and deliver this 68B packet immediately (zero cross-read holding latency).
+  const uint64_t frameUs = nowUs();
   pianokeyboard::mt2::TpFrame mtBatch[24] = {};
   unsigned mtBatchCount = 0;
-  const uint64_t frameUs = nowUs();
   for (unsigned i = 0; i < count; ++i) {
-    if (!sumOk && reports[i].id == kIdTouchpad) continue;
+    if (fDrainingUnblank && reports[i].id == kIdTouchpad) continue;
     if (gArgs.mt2 && reports[i].id == kIdTouchpad) {
-      processTouchpadMt2(reports[i], frameUs, mtBatch, mtBatchCount, 24);
+      processTouchpadMt2(reports[i], frameUs, mtBatch, mtBatchCount, 24u);
       continue;
     }
     dispatch(reports[i]);
   }
   if (mtBatchCount) deliverMt2Batch(mtBatch, mtBatchCount, frameUs);
-  return f == Frame::reports;
+  return true;
 }
 
 // "mods 02 keys 04 05" of a 9-byte keyboard report (hex).
@@ -2137,9 +2191,10 @@ void PianoKeyboard::serve()
       fReadAgain = false;
       fLastReadMs = now;
     } else if (due) {
+      const bool firstSpeculative = !edge && !levelDue && !fReadAgain;
       fReadAgain = false;
       bool gotReport = false;
-      while (readFrame()) {
+      while (readFrame(burst == 0 && firstSpeculative)) {
         gotReport = true;
         const bool more = (rd32(pinVa(kIrq) + kIntrStatus) & 1) != 0;
         if (more) wr32(pinVa(kIrq) + kIntrStatus, 0);
@@ -2207,7 +2262,9 @@ void PianoKeyboard::serve()
     if (minute.wakes) fIrqWakesAtMinute = fIrqWakes;
     uint32_t waitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, fConsecutiveErrors >= 50);
     if (gArgs.mt2 && fCover.running() && fHid[1] && fHid[1]->mt2Active()) {
-      if (fMtEncoder.needsTick()) {
+      if (fClickpad.releasePending() && waitMs > 8u) {
+        waitMs = 8u;
+      } else if (fMtEncoder.needsTick()) {
         const uint32_t mtWait = fMtEncoder.tickWaitMs(nowUs());
         if (mtWait && mtWait < waitMs) waitMs = mtWait;
       } else if (fMtEncoder.busy() && waitMs > 50u) {
@@ -2309,10 +2366,15 @@ void PianoKeyboard::unblank(const char *why)
 {
   fI2cRecovery.onWakeOrCoverEdge(true);
   fQuiesceLogged = false;
+  fHaveLastGoodFrame = false;
   drive(kSleep, true);
   const unsigned waited = ReadyWait::run([] { return level(kIrq); }, [](unsigned ms) { IOSleep(ms); });
   unsigned drained = 0;
-  while (drained < 8 && readFrame()) ++drained;
+  fDrainingUnblank = true;
+  while (drained < 8 && readFrame(false)) ++drained;
+  fDrainingUnblank = false;
+  fMtAssembler.reset();
+  fHaveLastGoodFrame = false;
   bool sent = true;
   if (fAttached) {
     fBacklight.detach();

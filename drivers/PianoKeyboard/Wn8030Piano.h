@@ -275,6 +275,34 @@ inline Vendor vendorKind(const Report &r, int *attached)
   default: return Vendor::other;
   }
 }
+
+// Preflights every unpacked report before any report in the frame is dispatched (atomic frame transaction, matching CoverFixture
+// and Project-SunUEFI PianoPogoReport.c): rejects corrupt touchpad counts (> 5) and truncated or checksum-bad attach messages.
+inline bool validFramePayloads(const Report *reports, unsigned count)
+{
+  for (unsigned i = 0; i < count; ++i) {
+    const Report &r = reports[i];
+    if (r.id == kIdTouchpad) {
+      if (r.bytes[kTouchpadBytes - 1] > 5u) return false;
+      continue;
+    }
+    int attached = -1;
+    if (vendorKind(r, &attached) == Vendor::attach) {
+      const unsigned size = r.bytes[5];
+      const unsigned checksum = 6u + size;
+      if (size < 4u || checksum >= r.length || sum8(r.bytes, checksum) != r.bytes[checksum]) return false;
+    }
+  }
+  return true;
+}
+
+// Exact 68-byte frame match for speculative-read deduplication (Project-SunUEFI PianoPogoService.c pattern, BSD-2-Clause-Patent).
+inline bool frameBytesEqual(const uint8_t a[kFrameBytes], const uint8_t b[kFrameBytes])
+{
+  for (unsigned i = 0; i < kFrameBytes; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
 // Whether a vendor message carries authentication material (the cover's UID, a challenge): never logged in full.
 inline bool authPayload(const Report &r)
 {
@@ -498,7 +526,7 @@ class Pointer {
     bool palmFollowed = false;
     for (unsigned f = 0; f < slots; ++f) {
       const uint8_t *p = tp + 2 + 8 * f;
-      if ((p[0] & 1) == 0) continue;   // lifted
+      if ((p[0] & 1) == 0) continue;   // lifted (Windows PTP uses Tip + Confidence; InRange may be 0)
       if ((p[0] & 4) == 0) {   // a palm: if it was a finger, its disappearance cannot finish a tap
         for (unsigned i = 0; i < fingers_; ++i) palmFollowed = palmFollowed || contacts_[i] == p[1];
         continue;
@@ -510,18 +538,49 @@ class Pointer {
         ys[at] = ys[at - 1];
       }
       ids[at] = p[1];
-      xs[at] = cfg_.invertX ? int32_t(kTouchXMax) - int32_t(le16(p + 4)) : int32_t(le16(p + 4));
-      ys[at] = cfg_.invertY ? int32_t(kTouchYMax) - int32_t(le16(p + 6)) : int32_t(le16(p + 6));
+      int32_t rx = int32_t(le16(p + 4));
+      int32_t ry = int32_t(le16(p + 6));
+      if (rx > int32_t(kTouchXMax)) rx = int32_t(kTouchXMax);
+      if (ry > int32_t(kTouchYMax)) ry = int32_t(kTouchYMax);
+      xs[at] = cfg_.invertX ? int32_t(kTouchXMax) - rx : rx;
+      ys[at] = cfg_.invertY ? int32_t(kTouchYMax) - ry : ry;
       ++seen;
     }
-    // A resting thumb: in the bottom fifth while another contact is above it; left out of everything below.
+    // A resting thumb: in the bottom fifth while another contact is above it; keep hysteresis until it lifts or
+    // moves well above the rest zone so the primary finger crossing kRestY does not snap 1-finger move into scroll.
     bool keep[kFingers] = {true, true, true};
-    bool above = false;
-    for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
     bool rested = false;
-    if (cfg_.restingThumb && above)
-      for (unsigned f = 0; f < seen; ++f)
-        if (ys[f] >= kRestY) { keep[f] = false; rested = true; }
+    if (cfg_.restingThumb) {
+      uint8_t nextRested[kFingers] = {};
+      uint8_t nextRestedCount = 0;
+      auto wasRested = [&](uint8_t id) {
+        for (uint8_t i = 0; i < restedCount_; ++i)
+          if (restedIds_[i] == id) return true;
+        return false;
+      };
+      for (unsigned f = 0; f < seen; ++f) {
+        if (wasRested(ids[f]) && ys[f] >= kRestY - 150) {
+          keep[f] = false;
+          rested = true;
+          if (nextRestedCount < kFingers) nextRested[nextRestedCount++] = ids[f];
+        }
+      }
+      bool above = false;
+      for (unsigned f = 0; f < seen; ++f) above = above || (keep[f] && ys[f] < kRestY);
+      if (above) {
+        for (unsigned f = 0; f < seen; ++f) {
+          if (keep[f] && ys[f] >= kRestY) {
+            keep[f] = false;
+            rested = true;
+            if (nextRestedCount < kFingers) nextRested[nextRestedCount++] = ids[f];
+          }
+        }
+      }
+      restedCount_ = nextRestedCount;
+      for (unsigned i = 0; i < kFingers; ++i) restedIds_[i] = nextRested[i];
+    } else {
+      restedCount_ = 0;
+    }
     unsigned fingers = 0;
     int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {};
     for (unsigned f = 0; f < seen; ++f) {
@@ -570,13 +629,32 @@ class Pointer {
     const bool threeSwipe = fingers >= 3;
     bool same = fingers == fingers_;
     for (unsigned f = 0; same && f < fingers; ++f) same = ids[f] == contacts_[f];
-    // A finger that came, went, swapped IDs, or paused starts from where it is: no jump.
-    if (fingers != fingers_ || !same || paused) {
+    // A finger that came, went or swapped IDs starts from where it is: no jump. After a brief pause with the
+    // same finger(s), reset scroll axis-lock and swipe anchor, but preserve small continuous 1-finger micro-steps
+    // and sub-count remainders so slow vertical motion is not dropped.
+    if (fingers != fingers_ || !same) {
       moveX_ = moveY_ = scrollX_ = scrollY_ = 0;
       lockX_ = lockY_ = 0;
       lock_ = 0;
       swipeX0_ = x;
       swipeY0_ = y;
+    } else if (paused) {
+      scrollX_ = scrollY_ = 0;
+      lockX_ = lockY_ = 0;
+      lock_ = 0;
+      swipeX0_ = x;
+      swipeY0_ = y;
+      const int32_t dx = x - x_, dy = y - y_;
+      const int32_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+      if (fingers == 1 && ax <= 150 && ay <= 150) {
+        travel_ += uint32_t(ax + (ay * kYNum + kYDen / 2) / kYDen);
+        if (!ignored_ && ms >= settleUntil_) {
+          moveX_ += dx;
+          moveY_ += kYNum * dy;
+        }
+      } else {
+        moveX_ = moveY_ = 0;
+      }
     } else if (fingers && (fingers > 1 || ids[0] == contacts_[0])) {
       const int32_t dx = x - x_, dy = y - y_;
       travel_ += uint32_t((dx < 0 ? -dx : dx) + ((dy < 0 ? -dy : dy) * kYNum + kYDen / 2) / kYDen);
@@ -697,13 +775,14 @@ class Pointer {
     if (cfg_.gestures) pendingSwipe_ = s;
   }
   // The scroll axis: decided after 40 X counts (~1.2 mm) of travel; 1 vertical, 2 horizontal, 3 free.
+  // Accumulates exact kYDen/kYNum numerators to avoid integer truncation bias on small diagonal steps.
   void lock(int32_t dx, int32_t dy)
   {
     if (!cfg_.axisLock || lock_) return;
-    lockX_ += uint32_t(dx < 0 ? -dx : dx);
-    lockY_ += uint32_t(((dy < 0 ? -dy : dy) * kYNum) / kYDen);
-    if (lockX_ + lockY_ < 40) return;
-    lock_ = lockY_ >= 2 * lockX_ ? 1 : lockX_ >= 2 * lockY_ ? 2 : 3;
+    lockX_ += uint32_t(dx < 0 ? -dx : dx) * uint32_t(kYDen);
+    lockY_ += uint32_t(dy < 0 ? -dy : dy) * uint32_t(kYNum);
+    if (lockX_ + lockY_ < 40u * uint32_t(kYDen)) return;
+    lock_ = lockY_ >= 2u * lockX_ ? 1 : lockX_ >= 2u * lockY_ ? 2 : 3;
   }
   static int32_t take(int32_t *pending, int32_t unit, int32_t limit)
   {
@@ -723,6 +802,8 @@ class Pointer {
   }
   PointerConfig cfg_;
   uint8_t contacts_[kFingers] = {};
+  uint8_t restedIds_[kFingers] = {};
+  uint8_t restedCount_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, palm_ = false;

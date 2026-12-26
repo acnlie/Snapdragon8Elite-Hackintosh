@@ -94,15 +94,22 @@ inline bool shouldContinueBurst(bool frameHadReports, bool irqHigh, bool irqEdge
 
 class AdaptiveHalfBit {
  public:
+  static constexpr uint32_t kInitialRecoverStreak = 128u;
+  static constexpr uint32_t kMaxRecoveries = 3u;
+
   void configure(uint32_t initialUs, uint32_t fallbackUs = kHalfBitFallbackUs) {
     initial_ = initialUs ? initialUs : 1u;
     fallback_ = fallbackUs < initial_ ? initial_ : fallbackUs;
     current_ = initial_;
     fellBack_ = false;
     triggers_ = 0u;
+    healthyStreak_ = 0u;
+    recoveries_ = 0u;
+    recoverThreshold_ = kInitialRecoverStreak;
   }
   bool onRetry() {
     ++triggers_;
+    healthyStreak_ = 0u;
     if (current_ < fallback_) {
       current_ = fallback_;
       fellBack_ = true;
@@ -110,10 +117,24 @@ class AdaptiveHalfBit {
     }
     return false;
   }
+  // Restores initial half-bit timing after sustained healthy validated frames with exponential backoff (bounded retries).
+  bool onHealthy() {
+    if (current_ <= initial_ || recoveries_ >= kMaxRecoveries) return false;
+    if (++healthyStreak_ < recoverThreshold_) return false;
+    healthyStreak_ = 0u;
+    current_ = initial_;
+    fellBack_ = false;
+    ++recoveries_;
+    recoverThreshold_ *= 4u;
+    return true;
+  }
+  // Resets the sustained healthy streak when a frame fails checksum or structural/payload validation.
+  void resetHealthyStreak() { healthyStreak_ = 0u; }
   uint32_t currentUs() const { return current_; }
   uint32_t initialUs() const { return initial_; }
   bool fellBack() const { return fellBack_; }
   uint32_t triggers() const { return triggers_; }
+  uint32_t recoveries() const { return recoveries_; }
 
  private:
   uint32_t initial_ = kHalfBitDefaultUs;
@@ -121,12 +142,17 @@ class AdaptiveHalfBit {
   uint32_t current_ = kHalfBitDefaultUs;
   bool fellBack_ = false;
   uint32_t triggers_ = 0u;
+  uint32_t healthyStreak_ = 0u;
+  uint32_t recoveries_ = 0u;
+  uint32_t recoverThreshold_ = kInitialRecoverStreak;
 };
 
 constexpr uint8_t kStageMake = 3u, kStageTouch = 4u, kStageBreak = 5u, kStageOut = 7u;
 constexpr uint8_t kFingerThumb = 1u, kFingerIndex = 2u, kFingerPalm = 7u;
 constexpr uint8_t kCodeMajor = 20u, kCodeMinor = 20u, kCodeSize = 10u, kCodePressure = 5u, kCodeAngle = 4u;
+constexpr uint8_t kPalmMajor = 120u, kPalmMinor = 80u, kPalmSize = 40u, kPalmPressure = 20u;
 constexpr uint8_t kFlagButton = 0x01u;
+constexpr int32_t kEdgeClampSlack = 4;  // small sensor-edge overshoot clamped; gross corrupt OOR (> +4) still rejected
 
 // HID Report Descriptor: Mouse Collection (Report ID 2, 8B) + Touch Pad Collection (Report ID 0x3f, 255B).
 constexpr uint8_t kDescriptor[] = {
@@ -319,18 +345,41 @@ struct TpFrame {
 class TpAssembler {
  public:
   static constexpr uint64_t kTailTimeoutUs = 15000ull;
+  static constexpr uint8_t kMaxContacts = 5u;
 
   // Feeds one 27-byte 0x19 packet. Returns true when a complete logical TpFrame is ready in `out`.
   bool feed(const uint8_t *tp, uint64_t nowUs, TpFrame &out) {
     if (!tp) return false;
+    bool expiredNow = false;
     if (expectTail_ && nowUs > headUs_ && (nowUs - headUs_) > kTailTimeoutUs) {
       ++expiredTails_;
       expectTail_ = false;
+      expiredNow = true;
     }
     const uint8_t cnt = tp[26];
     const uint8_t btns = tp[1] & 3u;
+    if (cnt > kMaxContacts) {
+      ++invalidCounts_;
+      if (expectTail_) ++droppedTails_;
+      expectTail_ = false;
+      pending_ = TpFrame{};
+      return false;
+    }
     if (cnt == 0u) {
+      const bool hasSlots = hasAnySlotData(tp, kFingers);
       if (expectTail_) {
+        if (!hasSlots) {
+          // All-zero contact slots mean a genuine all-fingers-up lift after a lost continuation tail:
+          // do not resurrect stale head contacts or latch old button bits.
+          ++droppedTails_;
+          expectTail_ = false;
+          pending_ = TpFrame{};
+          out = TpFrame{};
+          out.buttons = btns;
+          out.count = 0u;
+          out.timeUs = nowUs;
+          return true;
+        }
         const unsigned tailSlots = pending_.count > 3u ? (pending_.count - 3u) : 0u;
         for (unsigned s = 0; s < tailSlots && s < kFingers; ++s)
           pending_.c[3u + s] = decodeSlot(tp + 2u + 8u * s);
@@ -340,6 +389,10 @@ class TpAssembler {
         ++assembledMulti_;
         out = pending_;
         return true;
+      }
+      if (expiredNow && hasSlots) {
+        // A late continuation tail arrived past kTailTimeoutUs: drop it instead of forging an all-up lift.
+        return false;
       }
       out = TpFrame{};
       out.buttons = btns;
@@ -363,7 +416,7 @@ class TpAssembler {
     if (expectTail_) ++droppedTails_;
     pending_ = TpFrame{};
     pending_.buttons = btns;
-    pending_.count = cnt > TpFrame::kMaxSlots ? TpFrame::kMaxSlots : cnt;
+    pending_.count = cnt;
     pending_.timeUs = nowUs;
     for (unsigned s = 0; s < kFingers; ++s) pending_.c[s] = decodeSlot(tp + 2u + 8u * s);
     expectTail_ = true;
@@ -381,8 +434,15 @@ class TpAssembler {
   uint32_t assembledMulti() const { return assembledMulti_; }
   uint32_t droppedTails() const { return droppedTails_; }
   uint32_t expiredTails() const { return expiredTails_; }
+  uint32_t invalidCounts() const { return invalidCounts_; }
 
  private:
+  static bool hasAnySlotData(const uint8_t *tp, unsigned slots) {
+    for (unsigned i = 0; i < slots * 8u; ++i)
+      if (tp[2u + i] != 0u) return true;
+    return false;
+  }
+
   static TpContact decodeSlot(const uint8_t *p) {
     TpContact c;
     c.tip = (p[0] & 1u) != 0u;
@@ -397,7 +457,7 @@ class TpAssembler {
   TpFrame pending_ = {};
   uint64_t headUs_ = 0;
   bool expectTail_ = false;
-  uint32_t assembledMulti_ = 0, droppedTails_ = 0, expiredTails_ = 0;
+  uint32_t assembledMulti_ = 0, droppedTails_ = 0, expiredTails_ = 0, invalidCounts_ = 0;
 };
 
 class TpPacer {
@@ -436,7 +496,10 @@ class TpPacer {
     uint64_t totalSpan = stepUs * (batchCount - 1u);
     uint64_t startUs = nowUs > totalSpan ? (nowUs - totalSpan) : 0ull;
     if (haveLast_ && startUs < lastEmittedUs_ + kMinStepUs) startUs = lastEmittedUs_ + kMinStepUs;
-    if (startUs < nowUs && startUs + totalSpan > nowUs) {
+    if (startUs >= nowUs) {
+      stepUs = kMinStepUs;
+      totalSpan = stepUs * (batchCount - 1u);
+    } else if (startUs + totalSpan > nowUs) {
       uint64_t fit = (nowUs - startUs) / (batchCount - 1u);
       if (fit < kMinStepUs) fit = kMinStepUs;
       stepUs = fit;
@@ -489,16 +552,26 @@ struct Mt2Track {
 struct Mt2Stats {
   uint32_t frames = 0, tickFrames = 0, emptyFrames = 0, touches = 0, palms = 0, lifts = 0, vanished = 0;
   uint32_t jumps = 0, dropped = 0, duplicateIds = 0, resets = 0, maxContacts = 0, timestampBumps = 0, oorDropped = 0;
+  uint32_t watchdogReleases = 0;
 };
 
 class Mt2Encoder {
  public:
+  static constexpr uint64_t kLossWatchdogUs = 150000ull;  // 150 ms after I2C/checksum drop with no follow-up frame
+
   void configure(bool invertX, bool invertY, uint32_t scalePct = kScaleMinPct) {
     invertX_ = invertX;
     invertY_ = invertY;
     geom_ = makeGeometry(scalePct);
   }
   const Mt2Geometry &geometry() const { return geom_; }
+
+  // Arms the stuck-down watchdog when a transport/checksum error may have dropped a lift-off frame.
+  void notePacketLoss(uint64_t nowUs) {
+    if (!haveTime_ || !busy() || lossArmed_) return;
+    lossArmed_ = true;
+    lossAtUs_ = nowUs;
+  }
 
   bool busy() const {
     if (button_) return true;
@@ -512,39 +585,57 @@ class Mt2Encoder {
     if (idlePending_) return true;
     for (unsigned i = 0; i < kMaxTracks; ++i)
       if (t_[i].state == kTrackBreaking || t_[i].state == kTrackBroken) return true;
+    if (lossArmed_ && busy()) return true;
     return false;
   }
 
   uint32_t tickWaitMs(uint64_t nowUs) const {
     if (!needsTick()) return 0u;
-    const uint64_t elapsed = nowUs >= lastHostUs_ ? (nowUs - lastHostUs_) : 0ull;
-    const uint64_t remUs = elapsed < kTickUs ? (kTickUs - elapsed) : 1000ull;
+    bool urgent = idlePending_;
+    for (unsigned i = 0; i < kMaxTracks && !urgent; ++i)
+      if (t_[i].state == kTrackBreaking || t_[i].state == kTrackBroken) urgent = true;
+    if (urgent) {
+      const uint64_t targetUs = lastHostUs_ + kTickUs;
+      const uint64_t remUs = (nowUs < targetUs) ? (targetUs - nowUs) : 1000ull;
+      const uint32_t ms = uint32_t((remUs + 999ull) / 1000ull);
+      return ms ? ms : 1u;
+    }
+    const uint64_t lossTargetUs = lossAtUs_ + kLossWatchdogUs;
+    const uint64_t targetUs = lossTargetUs > lastHostUs_ ? lossTargetUs : lastHostUs_;
+    const uint64_t remUs = (nowUs < targetUs) ? (targetUs - nowUs) : 1000ull;
     const uint32_t ms = uint32_t((remUs + 999ull) / 1000ull);
     return ms ? ms : 1u;
   }
 
   uint32_t encodeFrame(const TpFrame &f, uint64_t nowUs, uint8_t out[kMaxReportBytes]) {
+    lossArmed_ = false;
     const uint32_t ts = stamp(nowUs);
     button_ = f.buttons != 0u ? 1u : 0u;
     ++stats_.frames;
     for (unsigned i = 0; i < kMaxTracks; ++i) t_[i].seen = 0u;
     for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
       const TpContact &raw = f.c[i];
-      if (raw.x < 0 || raw.x > int32_t(kTouchXMax) || raw.y < 0 || raw.y > int32_t(kTouchYMax)) {
+      if (raw.x < 0 || raw.x > int32_t(kTouchXMax) + kEdgeClampSlack ||
+          raw.y < 0 || raw.y > int32_t(kTouchYMax) + kEdgeClampSlack) {
         ++stats_.oorDropped;
         if (!raw.tip) {
           if (Mt2Track *tr = findLive(raw.id)) tr->seen = 2u;  // lift cleanly at last valid coords
         }
         continue;
       }
-      const int32_t cx = clampCoord(invertX_ ? int32_t(kTouchXMax) - raw.x : raw.x, int32_t(kTouchXMax));
-      const int32_t cy = clampCoord(invertY_ ? int32_t(kTouchYMax) - raw.y : raw.y, int32_t(kTouchYMax));
+      const int32_t rx = clampCoord(raw.x, int32_t(kTouchXMax));
+      const int32_t ry = clampCoord(raw.y, int32_t(kTouchYMax));
+      const int32_t cx = invertX_ ? int32_t(kTouchXMax) - rx : rx;
+      const int32_t cy = invertY_ ? int32_t(kTouchYMax) - ry : ry;
       Mt2Track *tr = findLive(raw.id);
       if (tr && tr->seen) {
         ++stats_.duplicateIds;
         continue;
       }
       if (!raw.tip) {
+        // Note: Windows Precision Touchpad / Linux hid-multitouch MT_CLS_WIN_8 key off Tip Switch +
+        // Confidence (In Range may remain 0 on real WN8030 firmware). Propagate live lift-off
+        // coordinates into kStageBreak so AppleMultitouchDriver preserves fast-flick inertia.
         if (tr) {
           tr->seen = 2u;  // lifting: BREAK then OUT on next tick
           tr->x = cx;
@@ -560,17 +651,17 @@ class Mt2Encoder {
           tr->state = kTrackBreaking;  // detach old ID; allocate new touch below
           tr->seen = 3u;
           tr = nullptr;
+        } else if (!raw.confident && !tr->palm) {
+          // Cleanly break a fingertip before opening a palm track instead of mutating finger 2->7 in-place.
+          tr->state = kTrackBreaking;
+          tr->seen = 3u;
+          tr = nullptr;
         } else {
           tr->seen = 1u;
           tr->x = cx;
           tr->y = cy;
           tr->x13 = toX13(cx, geom_.wq);
           tr->y13 = toY13(cy, geom_.hq);
-          if (!raw.confident && !tr->palm) {
-            tr->palm = 1u;
-            tr->finger = kFingerPalm;
-            ++stats_.palms;
-          }
           continue;
         }
       }
@@ -609,8 +700,17 @@ class Mt2Encoder {
     bool lifting = false;
     for (unsigned i = 0; i < kMaxTracks; ++i)
       if (t_[i].state == kTrackBreaking || t_[i].state == kTrackBroken) lifting = true;
-    if (!lifting && !idlePending_) return 0u;
-    if (nowUs >= lastHostUs_ && nowUs - lastHostUs_ < kTickUs) return 0u;
+    if (!lifting && !idlePending_) {
+      if (lossArmed_ && busy() && nowUs >= lossAtUs_ && nowUs >= lastHostUs_ &&
+          (nowUs - lossAtUs_) >= kLossWatchdogUs) {
+        lossArmed_ = false;
+        ++stats_.watchdogReleases;
+        ++stats_.tickFrames;
+        return resetRelease(nowUs, out);
+      }
+      return 0u;
+    }
+    if (nowUs < lastHostUs_ || nowUs - lastHostUs_ < kTickUs) return 0u;
     const uint32_t ts = stamp(nowUs);
     ++stats_.tickFrames;
     if (!lifting) {
@@ -632,6 +732,7 @@ class Mt2Encoder {
 
   // Synthesizes a clean break frame releasing any active button/tracks (safe across reset/detach/sleep).
   uint32_t resetRelease(uint64_t nowUs, uint8_t out[kMaxReportBytes]) {
+    lossArmed_ = false;
     ++stats_.resets;
     bool any = button_ != 0u;
     button_ = 0u;
@@ -750,10 +851,10 @@ class Mt2Encoder {
     p[1] = uint8_t(((x >> 8) & 0x1fu) | ((y & 7u) << 5));
     p[2] = uint8_t(y >> 3);
     p[3] = uint8_t(((y >> 11) & 3u) | ((t.finger & 7u) << 2) | ((stage & 7u) << 5));
-    p[4] = down ? kCodeMajor : 0u;
-    p[5] = down ? kCodeMinor : 0u;
-    p[6] = down ? kCodeSize : 0u;
-    p[7] = down ? kCodePressure : 0u;
+    p[4] = down ? (t.palm ? kPalmMajor : kCodeMajor) : 0u;
+    p[5] = down ? (t.palm ? kPalmMinor : kCodeMinor) : 0u;
+    p[6] = down ? (t.palm ? kPalmSize : kCodeSize) : 0u;
+    p[7] = down ? (t.palm ? kPalmPressure : kCodePressure) : 0u;
     p[8] = uint8_t((t.mtId & 0x0fu) | (kCodeAngle << 5));
   }
 
@@ -805,8 +906,8 @@ class Mt2Encoder {
 
   Mt2Track t_[kMaxTracks] = {};
   uint8_t nextId_ = 1u, button_ = 0u;
-  bool invertX_ = false, invertY_ = false, haveTime_ = false, idlePending_ = false;
-  uint64_t devUs_ = 0, lastHostUs_ = 0, lastMs_ = 0;
+  bool invertX_ = false, invertY_ = false, haveTime_ = false, idlePending_ = false, lossArmed_ = false;
+  uint64_t devUs_ = 0, lastHostUs_ = 0, lastMs_ = 0, lossAtUs_ = 0;
   uint32_t lastTs21_ = 0;
   Mt2Geometry geom_ = makeGeometry(kScaleMinPct);
   Mt2Stats stats_ = {};
