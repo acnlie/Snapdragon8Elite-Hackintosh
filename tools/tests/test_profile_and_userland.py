@@ -346,10 +346,21 @@ class UserlandTests(unittest.TestCase):
 
 
 class UserlandStatusTests(unittest.TestCase):
-    def test_piano_status_is_planned(self):
+    def test_piano_status_removed(self):
+        self.assertFalse((ROOT / 'tooling/native/piano-status').exists())
         values = tomllib.loads((ROOT / 'configs/userland.toml').read_text())
-        unit = next(u for u in values['unit'] if u.get('name') == 'piano-status')
-        self.assertEqual(unit.get('status'), 'planned')
+        names = [u.get('name') for u in values['unit']]
+        self.assertNotIn('piano-status', names)
+        for rel in (
+            'configs/userland.toml',
+            'tooling/userland/stage.py',
+            'tooling/userland/sync-runtime.sh',
+            'tooling/linux/build-all-linux.sh',
+            'tooling/linux/stage-full-parity-linux.sh',
+        ):
+            text = (ROOT / rel).read_text().lower()
+            for token in ('piano-status', 'piano_status', 'pianostatus'):
+                self.assertNotIn(token, text, f'{rel} still contains {token}')
 
 
 if __name__ == '__main__':

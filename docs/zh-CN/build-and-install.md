@@ -619,7 +619,7 @@ source ~/.config/piano/env
 > - `PIANO_EXTRA_RAM=1` / `--extra-ram`（将低段零散空闲 RAM 回收为 GPU Tier 专用池，所有内存规格均建议开启；24 GB 机型可获约 802 MiB GPU 池）
 > - `--bt-address-file private/bluetooth-address`（注入 `/chosen:mac-address-bluetooth0`，启用蓝牙与隔空投送）
 > - `PIANO_FW_ADDON=1`（打包完整外设与音频/视频固件附加层）
-> - `build-all-linux.sh image` 经 `parity` 步（`tooling/linux/stage-full-parity-linux.sh`）自动内置 `PianoStatus.app`、蓝牙 Path 1 运行时、灵动岛覆盖层与前置+后置摄像头（`PianoCamera.app` + `camera-sysextd` 覆盖层，零 Apple 开发者证书）；平板 macOS 侧 `install.sh` 自动对 `/Library/GPUBundles` 执行 `chown -R root:wheel` + `chflags -R restricted`，开机自动生效（XNU 0078 GPU bundle 沙盒放行前提）
+> - `build-all-linux.sh image` 经 `parity` 步（`tooling/linux/stage-full-parity-linux.sh`）自动内置蓝牙 Path 1 运行时、灵动岛覆盖层与前置+后置摄像头（`PianoCamera.app` + `camera-sysextd` 覆盖层，零 Apple 开发者证书）；平板 macOS 侧 `install.sh` 自动对 `/Library/GPUBundles` 执行 `chown -R root:wheel` + `chflags -R restricted`，开机自动生效（XNU 0078 GPU bundle 沙盒放行前提）
 
 #### 情况 A：24 GB / 16 GB / 12 GB 机型（标准一键打包）
 
@@ -747,7 +747,6 @@ ls -ldO /Library/GPUBundles/NativeAdrenoMetalV2.bundle
 | 显示与触控 | 120 Hz 流畅渲染、零掉帧、零花图标，触控方向正确（BOE 屏上下不反），外接键盘/触控板正常 |
 | GPU 硬件加速 | `machdep.piano_gpu_tier` 为 `state=ready`，Native Metal V2 正常工作 |
 | 无线与生态 | Wi-Fi、蓝牙、隔空投送（AirDrop）均正常识别 |
-| PianoStatus 菜单栏电量面板 | `PianoStatus.app` 已随全量一致暂存打入 Data 种子，菜单栏电量面板显示与读数正常 |
 | 灵动岛 | 灵动岛覆盖层正常显示，空闲自动隐藏 |
 | 磁吸键盘触摸板（MT2） | MT2 磁吸键盘触摸板多点触控与手势正常 |
 | 原生应用图标 | 原生应用图标显示正常（无白块、无破损） |

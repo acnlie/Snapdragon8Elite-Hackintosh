@@ -13,7 +13,7 @@
 #   fd         Build UEFI FD (tooling/firmware/build-fd.sh)
 #   kexts      Build all native kexts (tooling/ci/build-kexts.sh)
 #   metal      Build & 4K-sign NativeAdrenoMetalV2.bundle (metal-v2/build-bundle-f1-a830-debian.sh)
-#   parity     Full-parity userland: PianoStatus.app + Bluetooth Path 1 + Dynamic Island staged (stage-full-parity-linux.sh)
+#   parity     Full-parity userland: Bluetooth Path 1 + Dynamic Island + camera staged (stage-full-parity-linux.sh)
 #   image      Stage userland+Metal V2, link KC, inject 3-code ADT, pack 120 Hz RAM image
 #   gates      Run all 6 binary hard gates (tools/check-kc-gates.py)
 #
@@ -379,7 +379,7 @@ step_cdsp_npu() {
 }
 
 step_parity() {
-  say "parity (full-parity userland: PianoStatus.app + Bluetooth Path 1 + Dynamic Island)"
+  say "parity (full-parity userland: Bluetooth Path 1 + Dynamic Island + camera)"
   local args=()
   local parity_env=("K273_INPUTS=$I" "MACOS_SDK=$MACOS_SDK")
   if [ "$SKIP_NPU" = 0 ] && [ "$PIANO_CDSP_NPU" != 0 ] && [ -f "$D/out/cdsp-npu/piano-npud" ]; then

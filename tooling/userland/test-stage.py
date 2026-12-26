@@ -123,8 +123,8 @@ def manifest_tests(tmp):
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
           'piano-still-wallpaper: the script, its job and its three data files (0644, no CDHash)')
     planned_units = {n for n, u in names.items() if u['planned']}
-    check(planned_units == {'piano-wifi', 'piano-status'},
-          'piano-wifi and piano-status (until PIANO_STATUS_APP is given) are the planned units')
+    check(planned_units == {'piano-wifi'},
+          'piano-wifi is the planned unit')
     # cikl1 (2026-11-22): the legacy CIKL policy is retired (off; its binary stays for piano-coreimage-restore's --remove)
     check(all(u['on'] for u in plan['units'] if u['name'] != 'piano-coreimage-compat')
           and not names['piano-coreimage-compat']['on'] and names['piano-still-wallpaper']['on']

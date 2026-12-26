@@ -1215,7 +1215,7 @@
       "id": "seed.stage-userland",
       "category": "seed",
       "path": "tooling/userland/stage.py",
-      "sha256": "c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c",
+      "sha256": "b1e84f84c4c62c9580e3e5b0307cc9272c5bd0fd59e7a88234f03589afd33ba6",
       "origin": "userland staging; --gpu-bundle unit; --live mode = ESP layer, Debian-compatible (pure Python)",
       "class": "A",
       "status": "committed"
@@ -2243,7 +2243,7 @@
     {
       "path": "configs/userland.toml",
       "old_sha256": "e642f23710b1b47173b337dbbb1689101f7ab8dacd2a47d20587c88fcf8d9300",
-      "new_sha256": "ec32f08cca9d28d23829fe765e2c63194e5a0c8e1e25772f8d3e21e7c170e192",
+      "new_sha256": "1c267f6a40eeaad7a49ea7d7c80de772ce219ada3c53b22dca9dc7f3325d4ede",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2363,7 +2363,7 @@
     {
       "path": "tooling/userland/sync-runtime.sh",
       "old_sha256": "41634a8a0d4058db9159222157faf83cc0c579c183bdbc76d03a3e3f6c361359",
-      "new_sha256": "352805cd8773ba5c6408cb2e79c72d0889f61a20b5c6e4c08644bed3f5680f35",
+      "new_sha256": "24bffbc15b46f722425ee590c9e85cc9c73122a288b1173ca079b01b1543e44b",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2371,7 +2371,7 @@
     {
       "path": "tools/tests/test_profile_and_userland.py",
       "old_sha256": "c0f2df8067ae849f4aeee20b328adb838a5bdf8d430d9679fc3d21c59bb9640c",
-      "new_sha256": "d07777e88ba3b47d1d2b8d390176d7c7e71886f137b7d8ab707b007d4d0472a9",
+      "new_sha256": "7569f9d24da5d31a1833bde9f8ea4bedd92e4a39dcf02791b95455ef73769ed1",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2683,7 +2683,7 @@
     {
       "path": "docs/zh-CN/build-and-install.md",
       "old_sha256": "28b3ce38f95a5f90c98434b4e06bc66a3fb343d50a0c72ec8eb9d2d2d2a2f3d1",
-      "new_sha256": "4867b6c1bed136ea9eeecdc04c6b03209b126add2b33214bc8aa525f98b2bc03",
+      "new_sha256": "52b6ef388137c2745db74b5cb100ffaed053398acaae4c220dba0060b0a39411",
       "source": "feat/linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2867,7 +2867,7 @@
     {
       "path": "docs/zh-CN/install.md",
       "old_sha256": "ba1379fdde27fe932fec3758a10567e1c9d8e4ea37772eda417bccfea4635e07",
-      "new_sha256": "ffd9ecbb890e61d172ce63c489498d8e96eefa867e8b8d9107fccdd613db7e0d",
+      "new_sha256": "b6d77b851266ba914862d0876932d7bc466fd758831d41c20a311c081ec96482",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3003,7 +3003,7 @@
     {
       "path": "tooling/linux/build-all-linux.sh",
       "old_sha256": "360f49a92ed94845d804e8f6d4f2b7efb073f81b815ae63c41d9abd3abd78269",
-      "new_sha256": "735e50cb4bb2c306b6975a6a714db678a11a53d9ebcfaf807cc75add074b3003",
+      "new_sha256": "e537f37ac509cbd1d51719e06f1c23c125fc90fea24bb53901e8ceebe558f626",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3107,7 +3107,7 @@
     {
       "path": "tooling/userland/stage.py",
       "old_sha256": "f9f76e0b34fa864a63889e328b082473087b3a458aff1d629f191d24dec2c0cb",
-      "new_sha256": "c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c",
+      "new_sha256": "b1e84f84c4c62c9580e3e5b0307cc9272c5bd0fd59e7a88234f03589afd33ba6",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3115,7 +3115,7 @@
     {
       "path": "tooling/userland/test-stage.py",
       "old_sha256": "81e503ba688416c1f8d2a867d7cbb310a6f25e6f2494b50f8df0cbcd4b4432fd",
-      "new_sha256": "e2bab08ec869a888a6deaf295d08742f86b9f94d7bd85364e04421923422a52f",
+      "new_sha256": "8992a4a108573bfced93267b01dd11d320557f253c60f514c2b082adb480c7d3",
       "source": "public-main",
       "class": "A",
       "status": "committed"

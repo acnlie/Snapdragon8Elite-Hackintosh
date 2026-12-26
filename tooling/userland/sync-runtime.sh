@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT=/; APPLY=0; FIX_APPLE=0; CLEAN_GPU_FLOOR=0; FIX_WIFI_EN0=0
 # PIANO_BT_RUNTIME_DIR is the environment form of --bt-runtime-dir (the Bluetooth Path 1 tree to
 # publish under /private/var/piano/bluetooth-path1); an explicit flag still wins.
-GPU_BUNDLE=; THERMALD_BIN=; BT_RUNTIME_DIR=${PIANO_BT_RUNTIME_DIR:-}; HAL_BUNDLE=; PIANO_STATUS=; DYNAMIC_ISLAND=
-usage() { echo 'sync-runtime.sh [--root DIR] [--apply] [--gpu-bundle PATH] [--fix-apple-dir] [--clean-legacy-gpu-floor] [--fix-wifi-en0] [--thermald-bin PATH] [--bt-runtime-dir PATH] [--hal-bundle PATH] [--piano-status PATH] [--dynamic-island DIR]'; }
+GPU_BUNDLE=; THERMALD_BIN=; BT_RUNTIME_DIR=${PIANO_BT_RUNTIME_DIR:-}; HAL_BUNDLE=; DYNAMIC_ISLAND=
+usage() { echo 'sync-runtime.sh [--root DIR] [--apply] [--gpu-bundle PATH] [--fix-apple-dir] [--clean-legacy-gpu-floor] [--fix-wifi-en0] [--thermald-bin PATH] [--bt-runtime-dir PATH] [--hal-bundle PATH] [--dynamic-island DIR]'; }
 while (($#)); do
   case $1 in
     --root) ROOT=$2; shift 2 ;; --apply) APPLY=1; shift ;;
@@ -13,7 +13,7 @@ while (($#)); do
     --clean-legacy-gpu-floor) CLEAN_GPU_FLOOR=1; shift ;;
     --fix-wifi-en0) FIX_WIFI_EN0=1; shift ;;
     --thermald-bin) THERMALD_BIN=$2; shift 2 ;; --bt-runtime-dir) BT_RUNTIME_DIR=$2; shift 2 ;;
-    --hal-bundle) HAL_BUNDLE=$2; shift 2 ;; --piano-status) PIANO_STATUS=$2; shift 2 ;; --dynamic-island) DYNAMIC_ISLAND=$2; shift 2 ;; -h|--help) usage; exit 0 ;;
+    --hal-bundle) HAL_BUNDLE=$2; shift 2 ;; --dynamic-island) DYNAMIC_ISLAND=$2; shift 2 ;; -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -93,14 +93,6 @@ if [[ -n $THERMALD_BIN ]]; then
   fi
 fi
 if [[ -n $BT_RUNTIME_DIR ]]; then install_tree "$BT_RUNTIME_DIR" "$(target /private/var/piano/bluetooth-path1)" bluetooth-runtime; fi
-if [[ -n $PIANO_STATUS ]]; then
-  # The build script stages under the name the app plist documents; the app tree comes from the
-  # build output directory and the plist from the repo. Aqua agent: the login session loads it,
-  # never launchctl bootstrap.
-  install_file "$SCRIPT_DIR/tooling/native/piano-status/build-piano-status.sh" "$(target /usr/local/libexec/piano-status-build.sh)" 755 piano-status-build
-  install_tree "$PIANO_STATUS/PianoStatus.app" "$(target /Applications/PianoStatus.app)" piano-status-app
-  install_file "$SCRIPT_DIR/tooling/native/piano-status/com.unixnu.piano-status.plist" "$(target /Library/LaunchAgents/com.unixnu.piano-status.plist)" 644 piano-status-plist
-fi
 if [[ -n $DYNAMIC_ISLAND ]]; then
   di_bin=$DYNAMIC_ISLAND/piano-di-mount
   [[ -f $di_bin ]] || di_bin=$DYNAMIC_ISLAND/helpers/piano-di-mount

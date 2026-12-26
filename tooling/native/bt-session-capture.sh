@@ -61,7 +61,7 @@ redact() {
 preflight_reads=$(cat <<'REMOTE'
 export LC_ALL=C
 set +e
-piano_status() {
+piano_bt_status() {
     /usr/sbin/ioreg -r -c PianoBluetooth -d 1 -l -w0 |
         /usr/bin/grep -E 'piano-bt-(state|host-ready|h4-le-masks|radio-le-rssi)'
 }
@@ -86,7 +86,7 @@ printf '%s\n' '@@ sysctl'
 printf '%s\n' '@@ dev'
 /bin/ls -l /dev/cu.BLTH
 printf '%s\n' '@@ pianobt'
-piano_status
+piano_bt_status
 printf '%s\n' '@@ hci'
 /usr/sbin/ioreg -r -c IOBluetoothHCIController -d 1 -w0
 printf '%s\n' '@@ service'
@@ -138,7 +138,7 @@ capture_preflight() {
         settle=timeout
         while (( (remaining = wait_seconds - SECONDS) > 0 )); do
             deadline=$(( remaining < 5 ? remaining : 5 ))
-            if sample=$(remote "$deadline" "$preflight_reads"$'\n''piano_status && launchd_status com.apple.bluetoothd' 2>/dev/null) &&
+            if sample=$(remote "$deadline" "$preflight_reads"$'\n''piano_bt_status && launchd_status com.apple.bluetoothd' 2>/dev/null) &&
                 grep -Eq '^[[:blank:]]*"piano-bt-host-ready" = Yes$' <<< "$sample" &&
                 grep -Eq '^[[:blank:]]*"piano-bt-h4-le-masks-patched" = [0-9]*[1-9][0-9]*$' <<< "$sample" &&
                 grep -Eq $'^\tstate = running$' <<< "$sample" &&

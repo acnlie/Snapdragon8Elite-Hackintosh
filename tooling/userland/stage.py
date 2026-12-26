@@ -15,10 +15,7 @@ job told to run it, the Mach-Os' CDHashes added to the trust cache, and a record
     --hal-bundle DRIVER (with any mode, repeatable)                a Core Audio HAL plug-in (AudioServerPlugIn) as one more unit,
                                                                    audio-<name>: every file of DRIVER at
                                                                    /Library/Audio/Plug-Ins/HAL/<name>.driver/..., Mach-Os trusted
-    --piano-status-app DIR                                         a built PianoStatus.app as one more unit
-                                                                   (/Applications/PianoStatus.app), its Mach-O trusted; the same
-                                                                   as $PIANO_STATUS_APP when set. $PIANO_DI_RUNTIME likewise
-                                                                   stages an external Dynamic Island runtime (tooling/native/
+    $PIANO_DI_RUNTIME                                              stages an external Dynamic Island runtime (tooling/native/
                                                                    dynamic-island/build-di-runtime.py's output) as unit
                                                                    piano-dynamic-island.
 In seed mode GPU bundle and HAL plug-in files are also put at their final paths before packing. WindowServer can load Metal (and
@@ -124,9 +121,6 @@ DI_DATA = frozenset((f'{DI_ROOT}/MacOS/MenuBarAgent', f'{DI_ROOT}/MenuBarAgent.s
 # the re-pinned sysextd overlay + the hash file mount-sysextd.c verifies (strict '<64hex>  Helpers/sysextd\n').
 CAMERA_SYSEXTD_ROOT = '/private/var/piano/camera-sysextd'
 CAMERA_SYSEXTD_DATA = frozenset((f'{CAMERA_SYSEXTD_ROOT}/Helpers/sysextd', f'{CAMERA_SYSEXTD_ROOT}/sysextd.sha256'))
-# The signed PianoStatus.app (tooling/native/piano-status/build-piano-status.sh): the five files the piano-status agent
-# job runs (its job plist comes from configs/userland.toml, unit piano-status).
-PIANO_STATUS_BUNDLE_FILE = re.compile(r'/Applications/PianoStatus\.app/Contents/(?:Info\.plist|MacOS/PianoStatus|Resources/(?:AppIcon\.icns|(?:en|zh-Hans)\.lproj/Localizable\.strings))$')
 CAMERA_BUNDLE_FILE = re.compile(
     r'/Applications/(?:PianoCamera|PianoCameraCapture)\.app/Contents/'
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
@@ -310,7 +304,7 @@ def dest_kind(dest):
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or dest in BT_DATA or dest in DI_DATA or dest in CAMERA_SYSEXTD_DATA or
                                 dest.startswith(f'{CAMERA_SYSEXTD_ROOT}/sysext-seed/') or
-                                PIANO_STATUS_BUNDLE_FILE.fullmatch(dest) or dest in DISPLAY_OVERRIDE_FILES else None)
+                                dest in DISPLAY_OVERRIDE_FILES else None)
 
 
 def check_file(f, unit, problems):
@@ -732,59 +726,6 @@ def add_cdsp_npu_runtime(plan):
     if problems:
         raise SystemExit('CDSP/NPU runtime:\n  ' + '\n  '.join(problems))
     plan['units'].extend((npu_unit, boot_unit, aned_unit))
-    return plan
-
-
-def add_piano_status_app(plan, supplied=None):
-    """The signed PianoStatus.app (tooling/native/piano-status/build-piano-status.sh) as one more unit, without a job:
-    the manifest's piano-status agent job (/Library/LaunchAgents/com.unixnu.piano-status.plist) runs it. Active when
-    PIANO_STATUS_APP is set non-empty or --piano-status-app is passed; never when neither is."""
-    if supplied is None:
-        supplied = os.environ.get('PIANO_STATUS_APP')
-    if not supplied:
-        return plan
-    bundle = Path(supplied).expanduser().resolve()
-    if bundle.is_symlink() or not bundle.is_dir():
-        raise SystemExit(f'PIANO_STATUS_APP: not a PianoStatus.app directory: {supplied}')
-    if bundle.name != 'PianoStatus.app':
-        raise SystemExit(f'PIANO_STATUS_APP: the directory must be named PianoStatus.app (got {bundle.name})')
-    unit = {'name': 'piano-status-app', 'about': 'signed PianoStatus menu bar agent (build-piano-status.sh)',
-            'on': True, 'default_on': True, 'planned': False, 'files': []}
-    problems = []
-    existing = {f['dest'] for u in plan['units'] for f in u['files']}
-    for inside in ('Contents/Info.plist', 'Contents/MacOS/PianoStatus', 'Contents/Resources/AppIcon.icns',
-                   'Contents/Resources/en.lproj/Localizable.strings',
-                   'Contents/Resources/zh-Hans.lproj/Localizable.strings'):
-        path = bundle / inside
-        if path.is_symlink() or not path.is_file():
-            problems.append(f'{inside}: missing or a symlink in {bundle.name}')
-            continue
-        dest = f'/Applications/{bundle.name}/{inside}'
-        if dest in existing:
-            problems.append(f'{dest}: destination already staged')
-            continue
-        executable = inside == 'Contents/MacOS/PianoStatus'
-        if executable:
-            data = path.read_bytes()
-            if data[:4] != b'\xcf\xfa\xed\xfe':
-                problems.append(f'{inside}: not a thin arm64 Mach-O')
-                continue
-            try:
-                trust_helpers().cdhash_bytes(data, f'{bundle.name}/{inside}')
-            except SystemExit as error:
-                problems.append(f'{inside}: {error}')
-                continue
-        file = check_file({'source': str(path), 'dest': dest, 'build': 'copy',
-                           'staged': f'files/{unit["name"]}/{inside}',
-                           'mode': '0755' if executable else '0644', 'trust': executable}, unit, problems)
-        existing.add(dest)
-        unit['files'].append(file)
-    if problems:
-        raise SystemExit('PianoStatus.app layout:\n  ' + '\n  '.join(problems))
-    for existing_unit in plan['units']:
-        if existing_unit['name'] == 'piano-status' and existing_unit.get('planned'):
-            existing_unit['planned'] = False
-    plan['units'].append(unit)
     return plan
 
 
@@ -1858,11 +1799,8 @@ def main():
                    help='a Metal plugin bundle as one more unit (/Library/GPUBundles/<name>.bundle), its Mach-Os trusted')
     p.add_argument('--hal-bundle', action='append', default=[], type=Path, metavar='DRIVER',
                    help='a Core Audio HAL plug-in as one more unit (/Library/Audio/Plug-Ins/HAL/<name>.driver), its Mach-Os trusted')
-    p.add_argument('--piano-status-app', type=Path, default=None, metavar='DIR',
-                   help='a built PianoStatus.app as one more unit (/Applications/PianoStatus.app), its Mach-O trusted '
-                        '(default: $PIANO_STATUS_APP when set)')
     a = p.parse_args()
-    plan = add_cdsp_npu_runtime(add_piano_status_app(add_dynamic_island_runtime(add_camera_linux_runtime(add_camera_package(add_bluetooth_runtime(add_hal_bundles(add_gpu_bundles(load_manifest(a.manifest, a.on, a.off), a.gpu_bundle), a.hal_bundle))))), a.piano_status_app))
+    plan = add_cdsp_npu_runtime(add_dynamic_island_runtime(add_camera_linux_runtime(add_camera_package(add_bluetooth_runtime(add_hal_bundles(add_gpu_bundles(load_manifest(a.manifest, a.on, a.off), a.gpu_bundle), a.hal_bundle))))))
     if a.plan:
         show_plan(plan)
     elif a.live:

@@ -343,111 +343,6 @@ class DynamicIslandRuntimeTests(unittest.TestCase):
         self.assertEqual(job['label'], 'com.unixnu.piano-dynamic-island')
 
 
-def piano_status_app(tmp):
-    """A built PianoStatus.app: the five files the manifest's piano-status agent job runs."""
-    app = tmp / 'PianoStatus.app'
-    (app / 'Contents/MacOS').mkdir(parents=True)
-    (app / 'Contents/Resources/en.lproj').mkdir(parents=True)
-    (app / 'Contents/Resources/zh-Hans.lproj').mkdir(parents=True)
-    exe, _ = build_signed_macho(9)
-    (app / 'Contents/MacOS/PianoStatus').write_bytes(exe)
-    (app / 'Contents/Info.plist').write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict/></plist>')
-    (app / 'Contents/Resources/AppIcon.icns').write_bytes(b'icon')
-    (app / 'Contents/Resources/en.lproj/Localizable.strings').write_bytes(b'"en" = "en";')
-    (app / 'Contents/Resources/zh-Hans.lproj/Localizable.strings').write_bytes(b'"zh" = "zh";')
-    return app
-
-
-class PianoStatusAppTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='piano-status-test-')
-        self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
-
-    def add(self, supplied=None):
-        env = {} if supplied is None else {'PIANO_STATUS_APP': str(supplied)}
-        with mock.patch.dict(os.environ, env, clear=False):
-            if supplied is None:
-                os.environ.pop('PIANO_STATUS_APP', None)
-            plan = {'units': []}
-            stage.add_piano_status_app(plan, supplied)
-        return plan
-
-    def test_unit_and_destinations(self):
-        app = piano_status_app(self.base)
-        plan = self.add(app)
-        unit = next(u for u in plan['units'] if u['name'] == 'piano-status-app')
-        self.assertTrue(unit['on'] and unit['default_on'])
-        self.assertNotIn('pinned', unit)
-        rows = {f['dest']: (f['mode'], f['trust']) for f in unit['files']}
-        self.assertEqual(rows, {
-            '/Applications/PianoStatus.app/Contents/Info.plist': ('0644', False),
-            '/Applications/PianoStatus.app/Contents/MacOS/PianoStatus': ('0755', True),
-            '/Applications/PianoStatus.app/Contents/Resources/AppIcon.icns': ('0644', False),
-            '/Applications/PianoStatus.app/Contents/Resources/en.lproj/Localizable.strings': ('0644', False),
-            '/Applications/PianoStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings': ('0644', False),
-        })
-        staged = [f['staged'] for f in unit['files']]
-        self.assertEqual(len(staged), len(set(staged)))
-        for dest in rows:
-            self.assertTrue(stage.PIANO_STATUS_BUNDLE_FILE.fullmatch(dest), dest)
-            self.assertEqual(stage.dest_kind(dest), 'file')
-
-    def test_inactive_when_unset(self):
-        plan = self.add(None)
-        self.assertEqual(plan['units'], [])
-
-    def test_unplans_manifest_piano_status_unit(self):
-        app = piano_status_app(self.base)
-        plan = {'units': [{'name': 'piano-status', 'planned': True, 'files': []}]}
-        stage.add_piano_status_app(plan, app)
-        self.assertFalse(plan['units'][0]['planned'])
-        self.assertEqual(plan['units'][1]['name'], 'piano-status-app')
-
-    def test_flag_beats_a_broken_env(self):
-        app = piano_status_app(self.base)
-        with mock.patch.dict(os.environ, {'PIANO_STATUS_APP': '/nonexistent/PianoStatus.app'}):
-            plan = {'units': []}
-            stage.add_piano_status_app(plan, app)
-        self.assertEqual([u['name'] for u in plan['units']], ['piano-status-app'])
-
-    def test_missing_file_refused(self):
-        app = piano_status_app(self.base)
-        (app / 'Contents/Info.plist').unlink()
-        with self.assertRaises(SystemExit) as caught:
-            self.add(app)
-        self.assertIn('layout', str(caught.exception))
-
-    def test_symlink_refused(self):
-        app = piano_status_app(self.base)
-        icon = app / 'Contents/Resources/AppIcon.icns'
-        icon.unlink()
-        icon.symlink_to('/etc/hosts')
-        with self.assertRaises(SystemExit) as caught:
-            self.add(app)
-        self.assertIn('layout', str(caught.exception))
-
-    def test_wrong_name_refused(self):
-        app = piano_status_app(self.base)
-        other = self.base / 'PianoStatusCopy.app'
-        app.rename(other)
-        with self.assertRaises(SystemExit) as caught:
-            self.add(other)
-        self.assertIn('named PianoStatus.app', str(caught.exception))
-
-    def test_unsigned_or_fat_executable_refused(self):
-        app = piano_status_app(self.base)
-        exe = app / 'Contents/MacOS/PianoStatus'
-        exe.write_bytes(struct.pack('<8I', 0xFEEDFACF, 0x0100000C, 2, 2, 0, 0, 0, 0))
-        with self.assertRaises(SystemExit) as caught:
-            self.add(app)
-        self.assertIn('not signed', str(caught.exception))
-        exe.write_bytes(build_fat([(0x80000002, b'e')]))
-        with self.assertRaises(SystemExit) as caught:
-            self.add(app)
-        self.assertIn('not a thin arm64 Mach-O', str(caught.exception))
-
-
 PROFILE = '''format = 1
 name = "test"
 args = ["kt_fixed_zones=120", "native-ufs-root-part=old", "data-persist=2", "smp=1"]
@@ -782,14 +677,14 @@ class InstallShGpuRestrictTests(unittest.TestCase):
         self.assertNotIn('missing restricted', out)
 
     def test_app_bundle_directories_get_the_same_hygiene_and_stop_at_the_app(self):
-        rows = [('apps', '0755', '/Applications/PianoStatus.app/Contents/MacOS/PianoStatus', b'#!/bin/sh\necho app\n')]
+        rows = [('apps', '0755', '/Applications/PianoCamera.app/Contents/MacOS/PianoCamera', b'#!/bin/sh\necho app\n')]
         self.manifest(rows)
         code, out = self.run_install('--boot', stub_env={'STUB_MODE': '700'})
         self.assertEqual(code, 0, out)
-        self.assertIn('/Applications/PianoStatus.app: directory', out)
+        self.assertIn('/Applications/PianoCamera.app: directory', out)
         self.assertNotIn('/Applications: directory', out)
         chowned = self.chown_log.read_text() if self.chown_log.exists() else ''
-        self.assertIn('PianoStatus.app', chowned)
+        self.assertIn('PianoCamera.app', chowned)
         self.assertNotIn(' /Applications\n', chowned)
 
 
@@ -955,8 +850,7 @@ class GptLayoutAutoDataTests(unittest.TestCase):
 
 class StageCliPlanTests(unittest.TestCase):
     def test_bare_plan_cli_exits_zero(self):
-        # Regression for the paren misplacement that sent a.piano_status_app into
-        # add_dynamic_island_runtime() (one positional param), killing every CLI call.
+        # Regression for the paren misplacement in stage.py's main() wrapper chain.
         proc = subprocess.run([sys.executable, str(STAGE_PY), '--plan'],
                               capture_output=True, text=True, cwd=str(ROOT))
         self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])

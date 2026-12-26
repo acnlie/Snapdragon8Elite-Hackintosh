@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Full-parity userland staging on pure Linux, in ONE command: PianoStatus.app + Bluetooth Path 1 + Dynamic Island + camera,
+# Full-parity userland staging on pure Linux, in ONE command: Bluetooth Path 1 + Dynamic Island + camera,
 # staged into the Data seed together with the GPU bundle — what tooling/linux/build-all-linux.sh's `parity` step runs
 # (and what the manual flow of docs/zh-CN/build-and-install.md does by hand).
 #
-#   tooling/linux/stage-full-parity-linux.sh [--dry-run] [--skip-bt] [--skip-di] [--skip-status] [--skip-camera]
+#   tooling/linux/stage-full-parity-linux.sh [--dry-run] [--skip-bt] [--skip-di] [--skip-camera]
 #                                            [--systemos-mount DIR] [--seed PATH] [--trust PATH] [--out DIR]
 #
-# Steps: build PianoStatus.app -> extract the original bluetoothd + MenuBarAgent + sysextd from the OS DMG (read-only
+# Steps: extract the original bluetoothd + MenuBarAgent + sysextd from the OS DMG (read-only
 # APFS mount via losetup, or a pre-mounted --systemos-mount DIR) into a scratch directory strictly outside every Git checkout ->
 # build-runtime.py (Bluetooth Path 1) -> build-di-runtime.py (Dynamic Island, reusing the BT runtime's mount helper)
 # -> build-linux-camera.py --with-tools --sysextd (camera apps + the re-pinned sysextd overlay, zero Apple developer certs)
-# -> stage.py with PIANO_BT_RUNTIME / PIANO_DI_RUNTIME / PIANO_CAMERA_LINUX_RUNTIME / PIANO_STATUS_APP, --gpu-bundle, --seed, --trust, --out.
-# All four parts are ON by default; the --skip-* flags exist for debugging.
+# -> stage.py with PIANO_BT_RUNTIME / PIANO_DI_RUNTIME / PIANO_CAMERA_LINUX_RUNTIME, --gpu-bundle, --seed, --trust, --out.
+# All three parts are ON by default; the --skip-* flags exist for debugging.
 #
 # Environment:
 #   K273_INPUTS        IPSW & root working directory (default: out/inputs/k273)
@@ -30,7 +30,6 @@ cd "$D"
 DRY_RUN=0
 SKIP_BT=0
 SKIP_DI=0
-SKIP_STATUS=0
 SKIP_CAMERA=0
 SYSTEMOS_MOUNT=
 SEED=
@@ -41,7 +40,6 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-bt) SKIP_BT=1; shift ;;
     --skip-di) SKIP_DI=1; shift ;;
-    --skip-status) SKIP_STATUS=1; shift ;;
     --skip-camera) SKIP_CAMERA=1; shift ;;
     --systemos-mount) SYSTEMOS_MOUNT=${2:?--systemos-mount needs a directory}; shift 2 ;;
     --seed) SEED=${2:?--seed needs a path}; shift 2 ;;
@@ -76,7 +74,6 @@ if [ -z "${MACOS_SDK:-}" ]; then
   fi
 fi
 GPU_BUNDLE=${PIANO_METAL_V2_BUNDLE:-$D/metal-v2/build-bundle/NativeAdrenoMetalV2.bundle}
-STATUS_APP=$D/out/piano-status/PianoStatus.app
 SUDO=${SUDO:-sudo}
 read -r -a SUDO_CMD <<< "$SUDO"
 
@@ -120,13 +117,6 @@ extract_originals() {
   cp "$di_src" "$TMP/MenuBarAgent"
   cp "$camera_src" "$TMP/sysextd"
 }
-
-if [ "$SKIP_STATUS" = 1 ]; then
-  say "status (skipped: --skip-status)"
-else
-  say "status (PianoStatus.app via build-piano-status.sh)"
-  run env "MACOS_SDK=$MACOS_SDK" bash tooling/native/piano-status/build-piano-status.sh
-fi
 
 # The Apple originals are only needed when at least one runtime is built; mount + extract just before use.
 NEED_ORIGINALS=0
@@ -226,7 +216,6 @@ stage_env=()
 [ -n "$BT_RUNTIME" ] && stage_env+=("PIANO_BT_RUNTIME=$BT_RUNTIME")
 [ -n "$DI_RUNTIME" ] && stage_env+=("PIANO_DI_RUNTIME=$DI_RUNTIME")
 [ "$SKIP_CAMERA" = 0 ] && stage_env+=("PIANO_CAMERA_LINUX_RUNTIME=$CAMERA_RUNTIME")
-[ "$SKIP_STATUS" = 0 ] && stage_env+=("PIANO_STATUS_APP=$STATUS_APP")
 if [ "${PIANO_CDSP_NPU:-1}" != 0 ]; then
   if [ -n "${PIANO_CDSP_NPU_DIR:-}" ]; then
     stage_env+=("PIANO_CDSP_NPU_DIR=$PIANO_CDSP_NPU_DIR")
@@ -241,9 +230,6 @@ else
   [ -f "$SEED" ] || { echo "error: no $SEED: tooling/userland/make-k273-data-seed-linux.sh" >&2; exit 1; }
   [ -f "$TRUST" ] || { echo "error: no $TRUST: tooling/k273/make-root-image.sh" >&2; exit 1; }
   [ -d "$GPU_BUNDLE" ] || { echo "error: no $GPU_BUNDLE: the metal step builds it" >&2; exit 1; }
-  if [ "$SKIP_STATUS" = 0 ]; then
-    [ -d "$STATUS_APP" ] || { echo "error: no $STATUS_APP: the status step builds it" >&2; exit 1; }
-  fi
   run env ${stage_env[@]+"${stage_env[@]}"} python3 tooling/userland/stage.py \
     --gpu-bundle "$GPU_BUNDLE" --seed "$SEED" --trust "$TRUST" --out "$OUT"
 fi

@@ -991,3 +991,14 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-26 Spectra TFE 980 Camera Port Review Fixes (NV12 Bounds, Host Tests, Log FPS)
 - `tooling/camera/extension/PianoCameraExtension.m`: `54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7` -> `22e8df1e2d97e3101ea44cf7f6f1c2ee314d28edf972ff97651e571e377dbc1c` (50689 bytes, Class A, `committed`)
+
+### 2026-12-26 Remove `PianoStatus.app` (`chore/remove-piano-status`)
+- `items[seed.stage-userland] (tooling/userland/stage.py)`: `c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c` -> `b1e84f84c4c62c9580e3e5b0307cc9272c5bd0fd59e7a88234f03589afd33ba6` (104629 bytes, Class A, `committed`)
+- `configs/userland.toml`: `ec32f08cca9d28d23829fe765e2c63194e5a0c8e1e25772f8d3e21e7c170e192` -> `1c267f6a40eeaad7a49ea7d7c80de772ce219ada3c53b22dca9dc7f3325d4ede` (21553 bytes, Class A, `committed`)
+- `tooling/userland/sync-runtime.sh`: `352805cd8773ba5c6408cb2e79c72d0889f61a20b5c6e4c08644bed3f5680f35` -> `24bffbc15b46f722425ee590c9e85cc9c73122a288b1173ca079b01b1543e44b` (18985 bytes, Class A, `committed`)
+- `tools/tests/test_profile_and_userland.py`: `d07777e88ba3b47d1d2b8d390176d7c7e71886f137b7d8ab707b007d4d0472a9` -> `7569f9d24da5d31a1833bde9f8ea4bedd92e4a39dcf02791b95455ef73769ed1` (22190 bytes, Class A, `committed`)
+- `docs/zh-CN/build-and-install.md`: `4867b6c1bed136ea9eeecdc04c6b03209b126add2b33214bc8aa525f98b2bc03` -> `52b6ef388137c2745db74b5cb100ffaed053398acaae4c220dba0060b0a39411` (45588 bytes, Class A, `committed`)
+- `docs/zh-CN/install.md`: `ffd9ecbb890e61d172ce63c489498d8e96eefa867e8b8d9107fccdd613db7e0d` -> `b6d77b851266ba914862d0876932d7bc466fd758831d41c20a311c081ec96482` (14790 bytes, Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `735e50cb4bb2c306b6975a6a714db678a11a53d9ebcfaf807cc75add074b3003` -> `e537f37ac509cbd1d51719e06f1c23c125fc90fea24bb53901e8ceebe558f626` (27169 bytes, Class A, `committed`)
+- `tooling/userland/stage.py`: `c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c` -> `b1e84f84c4c62c9580e3e5b0307cc9272c5bd0fd59e7a88234f03589afd33ba6` (104629 bytes, Class A, `committed`)
+- `tooling/userland/test-stage.py`: `e2bab08ec869a888a6deaf295d08742f86b9f94d7bd85364e04421923422a52f` -> `8992a4a108573bfced93267b01dd11d320557f253c60f514c2b082adb480c7d3` (89487 bytes, Class A, `committed`)

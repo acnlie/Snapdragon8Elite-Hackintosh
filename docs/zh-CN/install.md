@@ -271,10 +271,10 @@ GPU 固件钉由 `tooling/metal/stage-piano-gpu-firmware.py
 
    回滚：`sudo umount /System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS`
 
-3. 一键同步（PianoStatus 为 Aqua LaunchAgent，重登桌面自动拉起，**勿 `launchctl bootstrap`**）：
+3. 一键同步：
 
    ```bash
-   sudo ./tooling/userland/sync-runtime.sh --apply --gpu-bundle <GPU目录> --bt-runtime-dir <BT运行时目录> --piano-status <PianoStatus产物目录> --dynamic-island <BT运行时目录>
+   sudo ./tooling/userland/sync-runtime.sh --apply --gpu-bundle <GPU目录> --bt-runtime-dir <BT运行时目录> --dynamic-island <BT运行时目录>
    ```
 
 ## 7. 当前就绪度
