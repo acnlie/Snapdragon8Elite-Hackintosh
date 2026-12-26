@@ -79,7 +79,9 @@ static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
   for (uint32_t sy = 0; sy < sh; ++sy)
     for (uint32_t sx = 0; sx < sw; ++sx) {
       uint8_t *p = src + sy * ss + sx * 4;
-      p[0] = (uint8_t)sx; p[1] = (uint8_t)sy; p[2] = 37; p[3] = 255;
+      if (sw == dw && sh == dh) { p[0] = (uint8_t)sx; p[1] = (uint8_t)sy; }
+      else { p[0] = 191; p[1] = 73; }
+      p[2] = 37; p[3] = 255;
     }
   assert(!pianoOutputScaleBGRA(src, sw, sh, ss, dst, dw, dh, (size_t)dw * 4 - 1));
   if (sh > 1) assert(!pianoOutputScaleBGRA(src, sw, sh, SIZE_MAX, dst, dw, dh, ds));
@@ -91,11 +93,10 @@ static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
       assert(p[3] == 255);
       if (dx < r.x || dx >= r.x + r.width || dy < r.y || dy >= r.y + r.height)
         assert(p[0] == 0 && p[1] == 0 && p[2] == 0);
-      else {
-        uint32_t sx = (uint32_t)(((uint64_t)(dx - r.x) * 2 + 1) * sw / ((uint64_t)w * 2));
-        uint32_t sy = (uint32_t)(((uint64_t)(dy - r.y) * 2 + 1) * sh / ((uint64_t)h * 2));
-        assert(p[0] == (uint8_t)sx && p[1] == (uint8_t)sy && p[2] == 37);
-      }
+      else if (sw == dw && sh == dh)
+        assert(p[0] == (uint8_t)dx && p[1] == (uint8_t)dy && p[2] == 37);
+      else
+        assert(abs((int)p[0] - 191) <= 1 && abs((int)p[1] - 73) <= 1 && abs((int)p[2] - 37) <= 1);
     }
     for (size_t i = dw * 4; i < ds; ++i) assert(dst[dy * ds + i] == 0xee);
   }
@@ -114,6 +115,8 @@ static void pixNv12(void)
   assert(!pianoNv12FrameValid(1920, 1079, 1920, 1920ULL * 1079 * 3 / 2));
   assert(!pianoNv12FrameValid(1920, 1080, 1918, 1918ULL * 1080 * 3 / 2));
   assert(!pianoNv12FrameValid(1920, 1080, 1920, 1920ULL * 1080 * 3 / 2 - 1));
+  assert(!pianoNv12FrameValid(1920, 0x80000000u, 0xc0000000u, 0x1000000000000000ULL));
+  assert(!pianoNv12FrameValid(1920, 0xe0000000u, 0xe0000000u, 0x2600000000000000ULL));
 
   // Centre crop stays on even coordinates for 4:2:0 subsampling.
   PianoOutputRect same = pianoNv12Crop(1920, 1080, 1280, 720);

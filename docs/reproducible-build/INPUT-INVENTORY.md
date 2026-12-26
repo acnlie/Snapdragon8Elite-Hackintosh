@@ -988,3 +988,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `drivers/PianoCamera/PianoCamera.cpp`: `a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988` -> `9f9eecbda8365a772bfcb7e924cb60fc69af497565057c363b2a57b75e4f1ecd` (103685 bytes, Class A, `committed`)
 - `tooling/camera/extension/PianoCameraExtension.m`: `df9360bddf9fa7b82526c895d6be99b73185a0b5af503df3909fcd475e20218c` -> `54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7` (50236 bytes, Class A, `committed`)
 - `tooling/k27/build-native-piano-camera.sh`: `94cf4896fa6c420fe80d21829e7d63a0541b0fef75c4bb6ce4a2042c0a660eae` -> `7d7f3e921f7a3c99766bce581c95b8776086deeeb0667c510625f4432394b6ea` (4730 bytes, Class A, `committed`)
+
+### 2026-12-26 Spectra TFE 980 Camera Port Review Fixes (NV12 Bounds, Host Tests, Log FPS)
+- `tooling/camera/extension/PianoCameraExtension.m`: `54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7` -> `22e8df1e2d97e3101ea44cf7f6f1c2ee314d28edf972ff97651e571e377dbc1c` (50689 bytes, Class A, `committed`)

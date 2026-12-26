@@ -565,10 +565,17 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
   const uint8_t *y = (const uint8_t *)(uintptr_t)_raw + (uint64_t)frame->slot * kPianoCameraSlotBytes;
   const uint8_t *uv = y + (size_t)frame->stride * frame->height;
   if (CVPixelBufferLockBaseAddress(pb, 0)) return NO;
-  pianoCopyRows(y, frame->stride, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-                frame->width, frame->height);
-  pianoCopyRows(uv, frame->stride, CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                frame->width, frame->height / 2);
+  uint8_t *dstY = CVPixelBufferGetPlaneCount(pb) >= 2 ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : NULL;
+  uint8_t *dstUV = dstY ? CVPixelBufferGetBaseAddressOfPlane(pb, 1) : NULL;
+  const size_t dstYStride = dstY ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : 0;
+  const size_t dstUVStride = dstUV ? CVPixelBufferGetBytesPerRowOfPlane(pb, 1) : 0;
+  if (!dstY || !dstUV || !pianoOutputRowsValid(dstYStride, frame->width, frame->height) ||
+      !pianoOutputRowsValid(dstUVStride, frame->width, frame->height / 2)) {
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return NO;
+  }
+  pianoCopyRows(y, frame->stride, dstY, dstYStride, frame->width, frame->height);
+  pianoCopyRows(uv, frame->stride, dstUV, dstUVStride, frame->width, frame->height / 2);
   CVPixelBufferUnlockBaseAddress(pb, 0);
   attachColorMatrix(pb, YES);
   const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
@@ -729,7 +736,8 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       [self retimeOutput];
       dispatch_resume(self->_timer);
       os_log(gLog, "camera stream start sensor=%u index=%lu duration=%lld/%d source_fps=%d", self->_sensor,
-             (unsigned long)self->_activeFormat, self->_duration.value, self->_duration.timescale, kPianoNativeFps);
+             (unsigned long)self->_activeFormat, self->_duration.value, self->_duration.timescale,
+             self->_pix ? kPianoPixFps : kPianoNativeFps);
     });
     if (_sensor) dispatch_async(_captureQueue, ^{ [self readLive]; });
     return YES;

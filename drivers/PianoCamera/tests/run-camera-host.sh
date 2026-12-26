@@ -26,10 +26,15 @@ python3 tooling/camera/sensor-tables.py header data/camera "$build_dir/CameraTab
   drivers/PianoCamera/tests/camera_host.cpp -o "$build_dir/camera_host"
 PIANO_CAMERA_MANIFEST=data/camera/MANIFEST "$build_dir/camera_host"
 
-for t in camera_pix_host camera_af_host camera_live_handover_host; do
+for t in camera_pix_host camera_af_host camera_live_handover_host cam_switch_privacy_host camera_stream_lifecycle_stress_host; do
   "${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
     -fsanitize=address,undefined -fno-sanitize-recover=all \
     -pthread -I drivers/PianoCamera -I drivers/PianoPower -I drivers/PianoKeyboard -I drivers/include -I "$build_dir" \
     "drivers/PianoCamera/tests/${t}.cpp" -o "$build_dir/${t}"
   "$build_dir/${t}"
 done
+
+"${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra -Werror \
+  -fsanitize=address,undefined -fno-sanitize-recover=all \
+  tooling/camera/extension/tests/output_host.c -lm -o "$build_dir/output_host"
+"$build_dir/output_host"

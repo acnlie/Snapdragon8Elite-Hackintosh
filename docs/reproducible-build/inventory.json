@@ -1730,8 +1730,8 @@
     },
     {
       "path": "tooling/camera/extension/PianoCameraExtension.m",
-      "old_sha256": "df9360bddf9fa7b82526c895d6be99b73185a0b5af503df3909fcd475e20218c",
-      "new_sha256": "54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7",
+      "old_sha256": "54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7",
+      "new_sha256": "22e8df1e2d97e3101ea44cf7f6f1c2ee314d28edf972ff97651e571e377dbc1c",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
