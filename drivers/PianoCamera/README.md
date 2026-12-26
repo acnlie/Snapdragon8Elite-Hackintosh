@@ -31,7 +31,10 @@ refuses (c3rp, c3r: the release now keeps such words, runs first, and the report
   BUF_DONEs apart, the CSID/CSIPHY status), stop, one frame's statistics (with the first rows' bytes), the whole report logged, then
   everything down with the SMMU window first (while the camera NoC is voted and clocked; a found word this SMMU refuses is not
   written back). Rear 4080x3072 (S5KJN1), front 3264x1836 (OV32D40).
-- Levels 4-5 (a software ISP to NV12, a macOS camera device for apps) are designed in `docs/drivers/camera.md` §4, not built.
+- Levels 1–5 live streaming use the **Spectra TFE 980 hardware ISP pixel path** (`CameraPix.h`, `piano-camera-pix=1` default) delivering **1920×1080 NV12 (`420f`, BT.601 full-range) at 30 fps** directly into the ABI v2 ring (`kPianoCameraNV12`). Legacy software 4×4 RAW10 live conversion is removed from the CMIO extension (a kext reporting `pix != 1` fails closed).
+- Rear **GT9764 VCM autofocus** (`Gt9764.h`, `CameraAf.h`, `piano-camera-af=1` / `piano-camera-caf=1` defaults), **front portrait metering** (`piano-camera-front-portrait=1`), **faststart** (`piano-camera-faststart=1`), and newest-client-wins live arbitration (`CameraLiveArbiter.h`).
+- Extra ABI v2 selectors: `kPianoCameraFocusGet` (7), `kPianoCameraFocusSet` (8), and `kPianoCameraLiveMode` (9). Runtime sysctls: `machdep.piano_camera_faststart`, `machdep.piano_camera_caf`, `machdep.piano_camera_af_state`.
+- Note: `drivers/PianoA830` does not export `piano_rsc_irq_*`; this build passes `io.wakeLive = nullptr` (`gArgs.rscIrq = 0; gRsc.rscIrq = 0;`), keeping the 1 ms poll fallback and `pianoRpmhDone` IRQ-only rule.
 
 | File | What |
 |---|---|
@@ -40,15 +43,23 @@ refuses (c3rp, c3r: the release now keeps such words, runs first, and the report
 | `CameraSurvey.h` | portable: level 1's loads, its gates, the decoders, level 2's refusals |
 | `CameraPower.h` | portable: level 2 (the allowlist, the undo record, the sensors' sequences, the chip ID, the power-down) over an ops class |
 | `CciMaster.h` | portable: CCI0 master 1 (reset, timing, queued writes and register reads, NACK/timeout recovery), polled |
-| `CameraStream.h` | portable: level 3 (its allowlist, the undo record, PLL0 and the clocks, the route, the buffer, CSID/TFE/CSIPHY, the sensor's tables, the stream, the statistics, the power-down) |
+| `CameraStream.h` | portable: level 3+ (its allowlist, the undo record, PLL0 and the clocks, the route, the buffer, CSID/TFE/CSIPHY, the sensor's tables, the stream, pixel path, AF, statistics, power-down) |
+| `CameraPix.h` | portable: Spectra TFE 980 full pixel path (NV12 1920×1080@30fps), integer AE/AWB metering, front portrait weighting |
+| `CameraAf.h` | portable: integer contrast AF and continuous-focus watch state machine |
+| `Gt9764.h` | portable: rear GT9764 VCM lens actuator driver |
+| `CameraLiveArbiter.h` | portable: newest-client-wins live session arbitration |
+| `CameraRing.h` | portable: ABI v2 3-slot live frame ring |
 | `CameraSmmu.h` | portable: stream 0x1c00's route (bypass, our window, refused) and the window's release |
 | `CameraSmmuWindow.h` | portable: the translating window (PianoWifi's `WifiSmmuWindow.h`, copied) |
 | `CameraRpmh.h` | portable: one RPMh transaction on apps DRV-2 (PianoBluetooth's `BtRpmh.h`; commands with full addresses for the shared votes) |
 | `BitI2c.h` | portable: the software I2C master (PianoKeyboard's) |
 | `CameraPlan.h` | portable: `piano-camera-plan`, several test images' sequences on one boot (their arguments, the parser, the rule to go on) |
-| `tests/camera_host.cpp` | host tests against a board model (gates, CCI0 and bit-level sensors, PMIC/RPMh, timing; level 3: PLL0, the CAMSS blocks, the SMMU and its walk, memory, frames written by the model's write master; the tablet's SMMU rules and the teardown's order), failures at every step, the as-found check after every power-down, the tables' header |
+| `tests/camera_host.cpp` | host tests against a board model (gates, CCI0 and bit-level sensors, PMIC/RPMh, timing; level 3+: PLL0, CAMSS blocks, SMMU, memory, frames, teardown order) |
+| `tests/camera_pix_host.cpp` | host tests for Spectra TFE 980 pixel path, integer AE/AWB metering, and front portrait metering |
+| `tests/camera_af_host.cpp` | host tests for contrast AF and continuous-focus watch |
+| `tests/camera_live_handover_host.cpp` | host tests for newest-client-wins live session arbitration |
 
 Build: `tooling/k27/build-native-piano-camera.sh` (the tables' check against `data/camera/MANIFEST`, their header into `out/`, the
-host tests, a store check of the survey headers, the objects, the camera thread's stack bound (`tooling/k27/check-kext-stack.py`, at
+host tests, a store check of the survey/pixel/AF headers, the objects, the camera thread's stack bound (`tooling/k27/check-kext-stack.py`, at
 most 6 KiB of the kext's own frames: the thread has XNU's 16 KiB; the sequence's objects live in static storage), the import check). PianoCamera is in `configs/k27-native-kexts.txt`
-after PianoA830 (its lock words) and inert without `piano-camera`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+after PianoA830 (its lock words) and inert without `piano-camera`. Sources and licences: `UPSTREAM`, `LICENSE` (`GPL-2.0-or-later`; `data/camera/*.tbl` remains excluded via `.gitignore`).

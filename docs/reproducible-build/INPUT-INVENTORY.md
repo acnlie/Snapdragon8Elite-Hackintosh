@@ -983,3 +983,8 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `README.md`: `ccb81f5be72408b49e3fc841df0b73fe07c686785e68e1b031a47356ccecbf46` -> `8af1d5722a2be21079d40bd591080fc23a136d8441e4aee79b949e45b707f506` (17257 bytes, Class A, `committed`)
 - `docs/kb/current-state.md`: `fee53cd08050e4970e8d18481e6240f81b3fd923cf126eacbae65a97fd08eefe` -> `36f147ee2ba150c79f1f860c429504e79b1c011b5f8bd8dac5992225d4b12c57` (4987 bytes, Class A, `committed`)
 - `docs/kb/issues.json`: `f044b777893f2a958da99070dc851d7728479fdf56901f5ca3c298a1810691c6` -> `b4612eab4d13f75ed264a5c46ab269bf3f13c86f33fa96a835c1b614b2615926` (17122 bytes, Class A, `committed`)
+
+### 2026-12-26 Spectra TFE 980 Hardware ISP (1080p30 NV12), GT9764 AF & Front Portrait Metering
+- `drivers/PianoCamera/PianoCamera.cpp`: `a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988` -> `9f9eecbda8365a772bfcb7e924cb60fc69af497565057c363b2a57b75e4f1ecd` (103685 bytes, Class A, `committed`)
+- `tooling/camera/extension/PianoCameraExtension.m`: `df9360bddf9fa7b82526c895d6be99b73185a0b5af503df3909fcd475e20218c` -> `54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7` (50236 bytes, Class A, `committed`)
+- `tooling/k27/build-native-piano-camera.sh`: `94cf4896fa6c420fe80d21829e7d63a0541b0fef75c4bb6ce4a2042c0a660eae` -> `7d7f3e921f7a3c99766bce581c95b8776086deeeb0667c510625f4432394b6ea` (4730 bytes, Class A, `committed`)

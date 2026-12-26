@@ -107,8 +107,11 @@ def build_package(package, version, build):
     env = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
     frameworks = {
         HOST: ("Foundation", "SystemExtensions"),
-        EXT: ("Foundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics"),
+        EXT: ("Foundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
         CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
+    }
+    extra_flags = {
+        EXT: ("-Wl,-U,_CMIOExtensionPropertyStreamPosition",),
     }
     with tempfile.TemporaryDirectory() as temp:
         rights = Path(temp) / "entitlements.plist"
@@ -116,6 +119,7 @@ def build_package(package, version, build):
             setup(bundle, identifier, executable, version, build)
             cmd = ["xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-mmacosx-version-min=14.0",
                    "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fobjc-arc",
+                   *extra_flags.get(identifier, ()),
                    "-o", str(bundle / "Contents/MacOS" / executable), str(SOURCE / f"{executable if identifier != EXT else 'PianoCameraExtension'}.m")]
             if identifier == HOST:
                 cmd[-1] = str(SOURCE / "PianoCameraApp.m")

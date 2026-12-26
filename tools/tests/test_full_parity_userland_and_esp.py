@@ -1044,9 +1044,11 @@ class CameraBuilderTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(camera_builder._default_cc(), ROOT / 'metal-v2/bin/darwin-a830-cc')
         isp = (ROOT / 'drivers/PianoCamera/CameraIsp.h').read_text()
-        self.assertIn('pianoIspPreviewBGRA', isp)
-        self.assertIn('PianoIspConfig', isp)
-        self.assertIn('PianoIspState', isp)
+        self.assertNotIn('pianoIspPreviewBGRA', isp)
+        self.assertIn('pianoIsp', isp)
+        self.assertIn('PianoIspStats', isp)
+        self.assertTrue((ROOT / 'drivers/PianoCamera/CameraPix.h').is_file())
+        self.assertIn('kPianoCameraNV12', (ROOT / 'drivers/PianoCamera/PianoCameraABI.h').read_text())
 
 
 class CameraLinuxRuntimeTests(unittest.TestCase):

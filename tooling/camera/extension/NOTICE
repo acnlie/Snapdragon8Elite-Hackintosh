@@ -1,2 +1,26 @@
-The activation host and CMIO pattern provider are based on UniXNU-piano
-commit 87bc68f2, BSD-2-Clause-Patent. Copyright holder Leo Zhang.
+# Notice — `tooling/camera/extension/`
+
+The activation host and remaining non-GPL helper files in this directory are based
+on UniXNU-piano commit `87bc68f2` (`BSD-2-Clause-Patent`). Copyright holder Leo Zhang.
+
+`CameraOutput.h`, `PianoCameraExtension.m`, and `tests/provider_host.m` are licensed
+under **GPL-2.0-or-later** (`SPDX-License-Identifier: GPL-2.0-or-later`), isolated to
+this camera extension subdirectory. The repository root `LICENSE` (`MIT`) and other
+subdirectories remain unchanged.
+
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+
+Upstream provenance:
+- `https://github.com/counhopig/xiaomipad-8pro-macos-linux`
+  commit `161d1287ec686a90bfab8bbd08c2f2060fbfb9f3`
+  (`userland/camera-extension/PianoCameraExtension.m`, `tooling/camera/extension/CameraOutput.h`)
+- `https://github.com/lenzhang/UniXNU-xiaomipad8pro`
+  commit `db63836ae7da5cd70731462f93905010d8fcd364`
+  (`tooling/camera/extension/CameraOutput.h`)
+
+Local integration notes:
+- Preserves `com.unixnu.PianoCamera.Extension`, `sysextd` launch architecture, `Devices.h`,
+  `modelID = "Xiaomi Pad 8 Pro"`, `manufacturer = "UniXNU-piano"`, front `'bltn'` with
+  `canBeDefaultInput = YES`, and rear/pattern `'othr'` with `canBeDefaultInput = NO`.
+- Guards Apple-only `Accelerate` / `dispatch` helpers in `CameraOutput.h` with
+  `#if defined(__APPLE__)` so Linux host tests remain self-contained.

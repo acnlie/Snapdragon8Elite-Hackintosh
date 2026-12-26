@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera level 2 (piano-camera=2): one sensor powered as its Linux driver powers it, its chip ID read over its bus, and the
 // sensor powered down again; then the other one. Portable over an ops class O (the kernel's in PianoCamera.cpp; the host tests'
 // board model in tests/camera_host.cpp), with:
@@ -44,6 +44,8 @@
 #include "CameraSurvey.h"
 #include "CciMaster.h"
 
+namespace sm8750camera { template <class> class Sm8750CameraIdentify; }
+
 namespace pianocamera {
 
 struct VrmCmd {
@@ -52,6 +54,7 @@ struct VrmCmd {
 
 struct PowerOptions {
   bool rearCci = true;       // piano-camera-rear-bus=0 (default): CCI0; 1: software I2C on gpio115/116
+  bool rearFocus = false;    // opt-in live rear session owns the shared VAF/VIO sequence
   bool mclk24 = false;       // piano-camera-mclk24=1: the rear's MCLK at 24 MHz from the MCLK controller's PLL0 (960 MHz / 10 x 1/4)
   unsigned cciKhz = 400;     // 100 or 400 (CCI clock from the XO)
   unsigned bitHalfUs = 5;    // the software I2C's half bit (5: about 80-100 kHz)
@@ -165,20 +168,64 @@ class Session {
   // end() powers it down (always, after begin, whatever begin returned).
   bool begin(Sensor which, const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &s)
   {
+    return start(which, loader, pmic, so, s, nullptr);
+  }
+
+ private:
+  friend class sm8750camera::Sm8750CameraIdentify<O>;
+  using Check = bool (*)(O &, Sensor, const Survey &, const Survey &);
+  bool (*reserved_)(const O &) = nullptr; // ID only, between setup steps. Never inhibits release.
+  bool allowed() const { return !reserved_ || reserved_(ops); }
+  bool start(Sensor which, const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &s, Check check)
+  {
     renew(r_);
     renew(u_);
+    focusPower_ = focusPowerOrder_ = false;
     r_.attempted = true;
     r_.which = which;
     rear_ = which == Sensor::rear;
     f_ = &kSensors[rear_ ? 0 : 1];
     r_.bus = rear_ ? (opt.rearCci ? "CCI0 master 1" : "software I2C gpio115/116") : "software I2C gpio4/5";
     found_ = s;
-    if (bringUp(loader, pmic, so, s)) readId();
+    if (bringUp(loader, pmic, so, s, check)) readId(check && rear_ ? 1 : f_->idTries);
     return r_.idOk;
   }
-  void end() { powerDown(); }
+
+ public:
+  void end() { powerDown(false); }
   const SensorResult &result() const { return r_; }
   bool viaCci() const { return rear_ && opt.rearCci; }
+  bool sensorBusReady() const { return !viaCci() || (cci_.ready && !cci_.auxPending()); }
+  bool focusPowered() const { return focusPower_ && u_.cciUp && r_.idOk; }
+  CciResult focusWrite(const uint8_t *bytes, unsigned count, uint64_t now)
+  {
+    if (!focusPowered()) return CciResult::notReady;
+    quietBus_ = true;
+    const CciResult rc = cci_.startAuxWrite(0x0c, bytes, count, now);
+    quietBus_ = false;
+    return rc;
+  }
+  bool focusReadPosition(uint32_t &dac)
+  {
+    if (!focusPowered() || !sensorBusReady()) return false;
+    uint8_t code[2];
+    quietBus_ = true;
+    const CciResult rc = cci_.readAuxReg(0x0c, 0x03, code, sizeof code);
+    quietBus_ = false;
+    if (rc != CciResult::ok || code[0] > 3) return false;
+    dac = uint32_t(code[0]) << 8 | code[1];
+    return true;
+  }
+  CciResult focusPoll(uint64_t now)
+  {
+    quietBus_ = true;
+    const CciResult rc = cci_.pollAux(now);
+    quietBus_ = false;
+    if (rc != CciResult::pending && rc != CciResult::ok)
+      ops.note("gt9764: CCI0 M1 Q0 SID=0x0c %s irq=%08x words=%u cmd=%08x recovered=%u",
+               cciName(rc), cci_.auxStatus, cci_.auxCount, cci_.auxCmd, cci_.ready);
+    return rc;
+  }
   bool ownsTitan() const { return u_.titan; }   // TITAN_TOP was found collapsed and powered by this session
   void assertReset()
   {
@@ -203,6 +250,22 @@ class Session {
       ok = r_.i2c == I2c::ok;
     }
     ++r_.sensorWrites;
+    if (!ok) ++r_.sensorWriteFailures;
+    return ok;
+  }
+  // One sequential write over the software I2C (piano-camera-faststart=1: the front's tables): the 16-bit address of the first
+  // register, then `n` (1..kSensorRunMax) 8-bit values, which the sensor stores at consecutive addresses (its register address
+  // advances per byte). Only while begin()'s bus is up, and never over CCI0 (the rear's tables have almost no runs, and its indirect
+  // data port 0x6f12 must not be written this way).
+  static constexpr unsigned kSensorRunMax = 16;
+  bool sensorWriteRun(uint16_t reg, const uint8_t *values, unsigned n)
+  {
+    if (!n || n > kSensorRunMax || !r_.idOk || viaCci()) return false;
+    uint8_t b[2 + kSensorRunMax] = {uint8_t(reg >> 8), uint8_t(reg)};
+    for (unsigned i = 0; i < n; ++i) b[2 + i] = values[i];
+    r_.i2c = bit_.write(f_->address, b, 2 + n);
+    const bool ok = r_.i2c == I2c::ok;
+    r_.sensorWrites += n;
     if (!ok) ++r_.sensorWriteFailures;
     return ok;
   }
@@ -251,6 +314,11 @@ class Session {
     }
     ++r_.writes;
     ops.wr(pa, v, what);
+    for (const auto &pin : kPins) {
+      if (pa != tlmmCfg(pin.gpio) && pa != tlmmIo(pin.gpio)) continue;
+      const uint32_t mask = pa == tlmmIo(pin.gpio) ? kTlmmOut : UINT32_MAX;
+      if ((ops.rd(pa) ^ v) & mask) { ++r_.offWarnings; return false; }
+    }
     return true;
   }
   bool putQuiet(uint64_t pa, uint32_t v)
@@ -281,9 +349,16 @@ class Session {
     }
     return false;
   }
+  bool enter(int step, const char *what)
+  {
+    ops.step(step, what);
+    return allowed() || fail(step, Failure::refused);
+  }
   bool stopHere(int step)
   {
+    if (!allowed()) return !fail(step, Failure::refused);
     checkpoint(step);
+    if (!allowed()) return !fail(step, Failure::refused);
     if (opt.stopAt && step >= opt.stopAt) return !fail(step, Failure::stopped);
     return false;
   }
@@ -351,30 +426,32 @@ class Session {
   {
     const uint32_t v = ops.rd(cbcr);
     if (!put(cbcr, v & ~kCbcrEnable, what)) return;
-    if (!poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) ++r_.offWarnings;   // a branch another vote keeps running
+    if (!poll(cbcr, kCbcrClkOff | kCbcrEnable, kCbcrClkOff, kBranchPollUs)) ++r_.offWarnings;
   }
   // GCC's camera branches: CLK_ENABLE set where clear; then, by Linux's rule, a hardware-gated branch (HW_CTL: the tablet's camera
   // and MCLK-controller AHB, c1 2026-11-12) counts as on without a CLK_OFF wait (it reads CLK_OFF set while idle); any other must
   // show CLK_OFF clear within 500 us.
   bool gccBranchOn(unsigned i, uint32_t off, const char *what)
   {
+    const uint32_t initial = ops.rd(kGcc + off);
+    if (!allowed()) return false;
+    if (branchEnabled(initial) && gccClockOn(initial)) return true;
+    if (!ops.gccLock(true)) return false;
     const uint32_t v = ops.rd(kGcc + off);
-    if (branchEnabled(v) && gccClockOn(v)) return true;
-    ops.gccLock(true);
-    const bool ok = put(kGcc + off, v | kCbcrEnable, what);
-    ops.gccLock(false);
+    const bool ok = allowed() && (branchEnabled(v) || put(kGcc + off, v | kCbcrEnable, what));
+    u_.gcc[i] = ok && !branchEnabled(v);
+    if (!ops.gccLock(false)) { ++r_.offWarnings; return false; }
     if (!ok) return false;
-    u_.gcc[i] = !(v & kCbcrEnable);
     if (branchHwGated(v)) return true;
     return poll(kGcc + off, kCbcrClkOff, 0, kBranchPollUs);
   }
   void gccBranchOff(unsigned i, uint32_t off, const char *what)
   {
     if (!u_.gcc[i]) return;
-    ops.gccLock(true);
-    put(kGcc + off, ops.rd(kGcc + off) & ~kCbcrEnable, what);
-    ops.gccLock(false);
-    u_.gcc[i] = false;
+    if (!ops.gccLock(true)) { ++r_.offWarnings; return; }
+    if (put(kGcc + off, ops.rd(kGcc + off) & ~kCbcrEnable, what) && !branchEnabled(ops.rd(kGcc + off)))
+      u_.gcc[i] = false;
+    if (!ops.gccLock(false) || u_.gcc[i]) ++r_.offWarnings;
   }
 
   // An RCG to a configuration (the shared-RCG way: the root forced on for the switch, then released): CFG's source/divider/mode,
@@ -393,9 +470,13 @@ class Session {
       const uint32_t old = ops.rd(base + kRcgCfg);
       ok = put(base + kRcgCfg, (old & ~kRcgCfgMask) | cfg, what);
       ok = ok && put(base, ops.rd(base) | kRcgUpdate, "RCG CMD: UPDATE");
-      ok = ok && poll(base, kRcgUpdate, 0, kRcgUpdatePolls);
+      ok = ok && poll(base, kRcgUpdate, 0, kRcgUpdatePolls) && (ops.rd(base + kRcgCfg) & kRcgCfgMask) == cfg;
+      if (ok && mnd) ok = ops.rd(base + kRcgM) == m && ops.rd(base + kRcgN) == n && ops.rd(base + kRcgD) == d;
     }
-    put(base, ops.rd(base) & ~kRcgRootEn, "RCG CMD: ROOT_EN released");
+    if (!put(base, ops.rd(base) & ~kRcgRootEn, "RCG CMD: ROOT_EN released") || (ops.rd(base) & kRcgRootEn)) {
+      ++r_.offWarnings; // Even a root already configured for XO was forced on.
+      return false;
+    }
     return ok;
   }
 
@@ -441,8 +522,13 @@ class Session {
   }
 
   // ------------------------------------------------------------------------------------------------------------ rails
+  bool focusOrderedRail(unsigned i) const
+  {
+    return focusPowerOrder_ && (i == kRailRearVddio || i == kRailRearAfvdd);
+  }
   bool railOn(unsigned i, int step)
   {
+    if (!allowed()) return fail(step, Failure::refused);
     RailRecord &rec = r_.rails[i - railFirst()];
     rec.found = found_.rails[i];
     if (rec.found.enabled() && rec.found.ready()) {
@@ -452,7 +538,13 @@ class Session {
     }
     const VrmCmd cmds[3] = {{kVrmMode, kVrmModeHpm}, {kVrmVoltage, kRails[i].mv}, {kVrmEnable, 1}};
     rec.voted = true;
-    if (ops.vrm(i, cmds, 3)) return fail(step, Failure::rail);
+    const int vote = ops.vrm(i, cmds, 3);
+    if (vote) {
+      // The enable may have reached the PMIC before an RPMh timeout.
+      if (vote == -60 && focusOrderedRail(i) && !rec.found.enabled()) u_.rail[i] = true;
+      else if (vote != -16) ++r_.offWarnings; // Only a busy DRV-2 is known not to have sent it.
+      return fail(step, Failure::rail);
+    }
     rec.ours = true;
     u_.rail[i] = true;
     ops.msleep(1);
@@ -468,13 +560,40 @@ class Session {
   {
     if (!u_.rail[i]) return;
     const VrmCmd off = {kVrmEnable, 0};
-    if (ops.vrm(i, &off, 1)) ++r_.offWarnings;
-    u_.rail[i] = false;
+    int rc = ops.vrm(i, &off, 1);
+    if (rc && focusOrderedRail(i)) rc = ops.vrm(i, &off, 1);
+    if (rc) {
+      ++r_.offWarnings;
+      return;
+    }
     RailState now;
-    if (!ops.pmic(i, now)) r_.rails[i - railFirst()].off = now;
-    if (now.read && now.enabled()) ++r_.offWarnings;   // another voter keeps it on
+    if (ops.pmic(i, now) || !now.read) { ++r_.offWarnings; return; }
+    r_.rails[i - railFirst()].off = now;
+    if (now.enabled() || now.ready()) { ++r_.offWarnings; return; }
+    u_.rail[i] = false;
   }
   unsigned railFirst() const { return rear_ ? kRailRearVddd : kRailFrontVddio; }
+  bool focusRailReady(unsigned i, const RailState &on) const
+  {
+    return on.enabled() && on.ready() && on.mv + 8 >= kRails[i].mv && on.mv <= kRails[i].mv + 8;
+  }
+  bool rearIoRails()
+  {
+    const RailState &vio = found_.rails[kRailRearVddio];
+    const RailState &vaf = found_.rails[kRailRearAfvdd];
+    // Never cycle an externally owned rail to establish the actuator order.
+    focusPowerOrder_ = opt.rearFocus && viaCci() && !opt.blind && vio.read && !vio.enabled() && vaf.read &&
+                       (!vaf.enabled() || focusRailReady(kRailRearAfvdd, vaf));
+    if (!focusPowerOrder_)
+      return railOn(kRailRearVddio, kStepRails) && railOn(kRailRearAfvdd, kStepRails);
+    if (!railOn(kRailRearAfvdd, kStepRails)) return false;
+    ops.msleep(10);
+    if (!railOn(kRailRearVddio, kStepRails)) return false;
+    ops.msleep(2);
+    focusPower_ = focusRailReady(kRailRearAfvdd, r_.rails[kRailRearAfvdd - railFirst()].on) &&
+                  focusRailReady(kRailRearVddio, r_.rails[kRailRearVddio - railFirst()].on);
+    return true;
+  }
 
   // ------------------------------------------------------------------------------------------------------------- MCLK
   // The MCLK PLL (Rivian ELU): configured only when it is not running (CONFIG_CTL words, L 0x32, standby, RESET_N | BYPASSNL), then
@@ -491,6 +610,9 @@ class Session {
       put(p + kPllRivianL, 0x32, "MCLK PLL0 L_VAL: 0x32 (960 MHz)");
       put(p + 4, 0, "MCLK PLL0 OPMODE: standby");
       put(p, (ops.rd(p) & ~7u) | 6u, "MCLK PLL0 MODE: RESET_N | BYPASSNL");
+      if (ops.rd(p + 0x1c) != 0x12000000 || ops.rd(p + 0x20) != 0x00890263 || ops.rd(p + 0x24) != 0x1af04237 ||
+          ops.rd(p + kPllRivianL) != 0x32 || ops.rd(p + kPllOpmode) || (ops.rd(p) & 7u) != (kPllResetN | kPllBypassNl))
+        return false;
       u_.pllConfigured = true;
     }
     u_.pll = true;
@@ -498,7 +620,8 @@ class Session {
     put(p + 4, 1, "MCLK PLL0 OPMODE: run");
     if (!poll(p, kPllLockDet, kPllLockDet, 1500)) return false;
     put(p + kPllRivianUserCtl, ops.rd(p + kPllRivianUserCtl) | 7u, "MCLK PLL0 USER_CTL: outputs on");
-    return put(p, ops.rd(p) | kPllOutctrl, "MCLK PLL0 MODE: OUTCTRL");
+    return put(p, ops.rd(p) | kPllOutctrl, "MCLK PLL0 MODE: OUTCTRL") && pllRunning(ops.rd(p),ops.rd(p + kPllOpmode)) &&
+           (ops.rd(p + kPllRivianUserCtl) & kPllOutputs) == kPllOutputs;
   }
   void pllOff()
   {
@@ -507,7 +630,9 @@ class Session {
     put(p, ops.rd(p) & ~kPllOutctrl, "MCLK PLL0 MODE: OUTCTRL off");
     put(p + kPllRivianUserCtl, ops.rd(p + kPllRivianUserCtl) & ~7u, "MCLK PLL0 USER_CTL: outputs off");
     put(p + 4, 0, "MCLK PLL0 OPMODE: standby");
-    u_.pll = false;
+    if (ops.rd(p + kPllOpmode) || (ops.rd(p) & kPllOutctrl) || (ops.rd(p + kPllRivianUserCtl) & kPllOutputs))
+      ++r_.offWarnings;
+    else u_.pll = false;
   }
   bool mclkOn(int step)
   {
@@ -558,7 +683,7 @@ class Session {
     if (u_.mclkBranch) branchOff(kMclkCc + mclkBranch(n), "MCLK branch off");
     u_.mclkBranch = false;
     if (u_.mclkRcg) {
-      const bool mnd = rcgMode(u_.mclkWords[0]) != 0 || rcgMode(ops.rd(rcg + kRcgCfg)) != 0;
+      const bool mnd = (rear_ && opt.mclk24) || rcgMode(u_.mclkWords[0]) != 0 || rcgMode(ops.rd(rcg + kRcgCfg)) != 0;
       if (!rcgSet(rcg, u_.mclkWords[0] & kRcgCfgMask, mnd, u_.mclkWords[1], u_.mclkWords[2], u_.mclkWords[3], "MCLK RCG CFG: as found"))
         ++r_.offWarnings;
       u_.mclkRcg = false;
@@ -597,6 +722,8 @@ class Session {
       if (!poll(g + kGdscCfg, kGdscCfgDownDone, kGdscCfgDownDone, kGdscPollUs)) ++r_.offWarnings;
       // Collapsed again: the word as found (its wait values and RETAIN_FF), when it was found collapsed.
       if (u_.titanFound & kGdscCollapse) put(g, u_.titanFound, "TITAN_TOP GDSCR: as found (collapsed)");
+      const uint32_t mask = kGdscCollapse | kGdscPwrOn | kGdscRetainFf | kGdscHwControl | kGdscSwOverride | kGdscWaitMask;
+      if ((u_.titanFound & kGdscCollapse) && ((ops.rd(g) ^ u_.titanFound) & mask)) ++r_.offWarnings;
       u_.titan = false;
     }
     const uint32_t critical[4] = {kCcDrvAhb, kCcDrvXo, kCcGdscClk, kCcSleepClk};
@@ -639,11 +766,12 @@ class Session {
   void cciClocksOff()
   {
     if (u_.cci0) branchOff(kCamCc + kCcCci0, "CCI0 branch off");
-    if (u_.cci0Rcg)
-      rcgSet(kCamCc + kCcCci0Rcg, u_.cci0Words[0] & kRcgCfgMask, rcgMode(u_.cci0Words[0]) != 0, u_.cci0Words[1], u_.cci0Words[2],
-             u_.cci0Words[3], "CCI0 RCG CFG: as found");
+    if (u_.cci0Rcg && !rcgSet(kCamCc + kCcCci0Rcg, u_.cci0Words[0] & kRcgCfgMask, rcgMode(u_.cci0Words[0]) != 0,
+                              u_.cci0Words[1], u_.cci0Words[2], u_.cci0Words[3], "CCI0 RCG CFG: as found"))
+      ++r_.offWarnings;
     if (u_.topAhb) branchOff(kCamCc + kCcCamTopAhb, "camera top AHB branch off");
-    if (u_.slowAhbRcg) rcgSet(kCamCc + kCcSlowAhbRcg, u_.slowAhbCfg & kRcgCfgMask, false, 0, 0, 0, "slow AHB RCG CFG: as found");
+    if (u_.slowAhbRcg && !rcgSet(kCamCc + kCcSlowAhbRcg, u_.slowAhbCfg & kRcgCfgMask, false, 0, 0, 0, "slow AHB RCG CFG: as found"))
+      ++r_.offWarnings;
     u_.cci0 = u_.cci0Rcg = u_.topAhb = u_.slowAhbRcg = false;
   }
 
@@ -704,7 +832,8 @@ class Session {
   {
     if (u_.cciUp) {
       cci_.quiesce(u_.cciIrqMask);
-      u_.cciUp = false;
+      if (ops.rd(kCci0 + kCciIrqMask) != u_.cciIrqMask) ++r_.offWarnings;
+      else u_.cciUp = false;
     }
     pinRestore(sdaPin());
     pinRestore(sclPin());
@@ -713,12 +842,12 @@ class Session {
   }
 
   // ------------------------------------------------------------------------------------------------------------ the run
-  bool bringUp(const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &s)
+  bool bringUp(const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &s, Check check)
   {
     const bool camcc = (rear_ && opt.rearCci) || opt.camss;   // this path touches CAMCC
-    ops.step(kStepGcc, camcc ? (opt.votes ? "CAMCC's domains (MXC, MMCX: shared votes); GCC: camera AHB, camera XO, MCLK controller AHB (on where off)"
+    if (!enter(kStepGcc, camcc ? (opt.votes ? "CAMCC's domains (MXC, MMCX: shared votes); GCC: camera AHB, camera XO, MCLK controller AHB (on where off)"
                                           : "GCC: camera AHB, camera XO, MCLK controller AHB (on where off)")
-                             : "GCC: camera XO, MCLK controller AHB (on where off)");
+                             : "GCC: camera XO, MCLK controller AHB (on where off)")) return false;
     if (camcc && opt.votes) {
       if (ops.mmRails(true)) return fail(kStepGcc, Failure::votes);
       u_.votes = true;
@@ -730,12 +859,13 @@ class Session {
     if (!gccBranchOn(1, kGccCameraXo, "GCC camera XO on")) return fail(kStepGcc, Failure::gcc);
     if (!gccBranchOn(2, kGccMclkAhb, "GCC MCLK controller AHB on")) return fail(kStepGcc, Failure::gcc);
     if (stopHere(kStepGcc)) return false;
-    ops.step(kStepResurvey, "the survey again, with the controllers' AHB running");
+    if (!enter(kStepResurvey, "the survey again, with the controllers' AHB running")) return false;
     survey(loader, pmic, so, s);   // in place (a Survey is 1.8 KiB)
+    if (check && !check(ops, r_.which, found_, s)) return fail(kStepResurvey, Failure::refused);
     found_ = s;
     ops.surveyed(s);   // the controllers as step 201 made them readable (logged: c1 could not read them)
     checkpoint(kStepResurvey);
-    ops.step(kStepRefusals, "level 2's checks");
+    if (!enter(kStepRefusals, "level 2's checks")) return false;
     BusChoice bus;
     bus.rearCci = opt.rearCci;
     bus.blind = opt.blind;
@@ -745,55 +875,56 @@ class Session {
     }
     if (stopHere(kStepRefusals)) return false;
     // The bus first, as in Linux (the controller and its pins are up from its probe, before any sensor is powered).
-    ops.step(kStepBus, rear_ && opt.rearCci ? "the bus: TITAN_TOP, CCI0's clocks from the XO, its pins, the controller"
-                                            : "the bus: software I2C pins (GPIO, released)");
+    if (!enter(kStepBus, rear_ && opt.rearCci ? "the bus: TITAN_TOP, CCI0's clocks from the XO, its pins, the controller"
+                                            : "the bus: software I2C pins (GPIO, released)")) return false;
     if (!busUp(kStepBus)) return false;
     if (stopHere(kStepBus)) return false;
     const unsigned reset = rear_ ? kPinRearReset : kPinFrontReset, avdd = rear_ ? kPinRearAvdd : kPinFrontAvdd,
                    mclkPin = rear_ ? kPinRearMclk : kPinFrontMclk;
-    ops.step(kStepPins, "pins: reset low (asserted), supply enable low, the MCLK pin's function");
+    if (!enter(kStepPins, "pins: reset low (asserted), supply enable low, the MCLK pin's function")) return false;
     if (!pinOut(reset, false, "reset: GPIO output low (asserted)") || !pinOut(avdd, false, "analogue supply enable: GPIO output low") ||
         !pinFunc(mclkPin, "MCLK pin: its camera MCLK function"))
       return fail(kStepPins, Failure::allowlist);
     if (stopHere(kStepPins)) return false;
     if (rear_) {
-      ops.step(kStepRailFirst, "vddd: L1I 1096 mV (RPMh), read back");
+      if (!enter(kStepRailFirst, "vddd: L1I 1096 mV (RPMh), read back")) return false;
       if (!railOn(kRailRearVddd, kStepRailFirst)) return false;
       ops.udelay(kRearVdddToVddaUs);
       if (stopHere(kStepRailFirst)) return false;
-      ops.step(kStepAvdd, "vdda: gpio175 high (the fixed 2.8 V supply)");
+      if (!enter(kStepAvdd, "vdda: gpio175 high (the fixed 2.8 V supply)")) return false;
       if (!pinLevel(avdd, true, "rear vdda enable: high")) return fail(kStepAvdd, Failure::allowlist);
       ops.udelay(kFixedStartupUs);
       if (stopHere(kStepAvdd)) return false;
-      ops.step(kStepRails, "vddio: L6B 1800 mV, afvdd: L7B 2800 mV (RPMh), read back");
-      if (!railOn(kRailRearVddio, kStepRails) || !railOn(kRailRearAfvdd, kStepRails)) return false;
+      if (!enter(kStepRails, "vddio: L6B 1800 mV, afvdd: L7B 2800 mV (RPMh), read back")) return false;
+      if (!rearIoRails()) return false;
       if (stopHere(kStepRails)) return false;
     } else {
-      ops.step(kStepRails, "vddio: L10B 1800 mV, dvdd: L2G 1200 mV (RPMh), read back; avdd: gpio176 high");
+      if (!enter(kStepRails, "vddio: L10B 1800 mV, dvdd: L2G 1200 mV (RPMh), read back; avdd: gpio176 high")) return false;
       if (!railOn(kRailFrontVddio, kStepRails) || !railOn(kRailFrontDvdd, kStepRails)) return false;
       if (!pinLevel(avdd, true, "front avdd enable: high")) return fail(kStepRails, Failure::allowlist);
       ops.udelay(kFixedStartupUs);
       ops.udelay(kFrontSupplyToMclkUs);
       if (stopHere(kStepRails)) return false;
     }
-    ops.step(kStepMclk, rear_ && opt.mclk24 ? "MCLK1 24 MHz (PLL0 960 MHz / 10 x 1/4)" : rear_ ? "MCLK1 19.2 MHz (XO)" : "MCLK4 19.2 MHz (XO)");
+    if (!enter(kStepMclk, rear_ && opt.mclk24 ? "MCLK1 24 MHz (PLL0 960 MHz / 10 x 1/4)" : rear_ ? "MCLK1 19.2 MHz (XO)" : "MCLK4 19.2 MHz (XO)")) return false;
     if (!mclkOn(kStepMclk)) return false;
     if (!rear_) ops.udelay(kFrontMclkToResetUs);
     if (stopHere(kStepMclk)) return false;
-    ops.step(kStepReset, "reset released");
+    if (!enter(kStepReset, "reset released")) return false;
     if (!pinLevel(reset, true, "reset: high (released)")) return fail(kStepReset, Failure::allowlist);
     ops.udelay(rear_ ? kRearResetToIdUs : kFrontResetToIdUs);
     if (stopHere(kStepReset)) return false;
     return true;
   }
 
-  void readId()
+  void readId(unsigned attempts)
   {
-    ops.step(kStepId, rear_ ? "chip ID at 0x0000 (expect 0x38e1)" : "chip ID at 0x300a (expect 0x5632)");
+    if (!enter(kStepId, rear_ ? "chip ID at 0x0000 (expect 0x38e1)" : "chip ID at 0x300a (expect 0x5632)")) return;
     const bool viaCci = rear_ && opt.rearCci;
     bool mismatch = false;
-    for (unsigned t = 0; t < f_->idTries; ++t) {
+    for (unsigned t = 0; t < attempts; ++t) {
       if (t) ops.msleep(f_->idRetryMs);
+      if (!allowed()) { fail(kStepId, Failure::refused); return; }
       ++r_.tries;
       uint8_t b[2] = {};
       bool ok;
@@ -829,17 +960,18 @@ class Session {
   }
 
   // The reverse of the drivers' order; each part only for what Undo says was ours.
-  void powerDown()
+  void powerDown(bool identify)
   {
     ops.step(kStepDown, "power down (reverse order, only what this level changed)");
     const unsigned reset = rear_ ? kPinRearReset : kPinFrontReset, avdd = rear_ ? kPinRearAvdd : kPinFrontAvdd,
                    mclkPin = rear_ ? kPinRearMclk : kPinFrontMclk;
     assertReset();
-    busDown();
+    if (!identify) busDown();
     mclkOff();
     if (rear_) {
-      railOff(kRailRearAfvdd);
-      railOff(kRailRearVddio);
+      if (focusPowerOrder_) railOff(kRailRearVddio);
+      if (!focusPowerOrder_ || !u_.rail[kRailRearVddio]) railOff(kRailRearAfvdd);
+      if (!focusPowerOrder_) railOff(kRailRearVddio);
       if (u_.pin[avdd]) pinLevel(avdd, false, "rear vdda enable: low");
       ops.udelay(kRearOffVdddUs);
       railOff(kRailRearVddd);
@@ -851,6 +983,7 @@ class Session {
     pinRestore(mclkPin);
     pinRestore(avdd);
     pinRestore(reset);
+    if (identify) busDown();
     gccBranchOff(2, kGccMclkAhb, "GCC MCLK controller AHB off (as found)");
     gccBranchOff(1, kGccCameraXo, "GCC camera XO off (as found)");
     gccBranchOff(0, kGccCameraAhb, "GCC camera AHB off (as found)");
@@ -858,7 +991,8 @@ class Session {
       if (ops.mmRails(false)) ++r_.offWarnings;
       else u_.votes = false;
     }
-    bool clean = true;
+    bool clean = !r_.offWarnings;
+    for (bool b : u_.gcc) clean = clean && !b;
     for (bool b : u_.rail) clean = clean && !b;
     for (bool b : u_.pin) clean = clean && !b;
     r_.cleanOff = clean && !u_.titan && !u_.mclkBranch && !u_.pll && !u_.cciUp && !u_.votes;
@@ -872,6 +1006,7 @@ class Session {
   bool quietBus_ = false;
   const SensorFacts *f_ = &kSensors[0];
   CciMaster cci_{CciIo{}};
+  bool focusPower_ = false, focusPowerOrder_ = false;
   BitI2c bit_;
 };
 

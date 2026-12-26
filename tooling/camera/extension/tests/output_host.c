@@ -70,6 +70,7 @@ static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
     assert((uint64_t)r.width * sh <= (uint64_t)r.height * sw + sw / 2);
     assert((uint64_t)r.height * sw <= (uint64_t)r.width * sh + sh / 2);
   }
+#if defined(__APPLE__)
   const size_t ss = sw * 4 + 12, ds = dw * 4 + 20;
   uint8_t *src = malloc(ss * sh), *dst = malloc(ds * dh + 32);
   assert(src && dst);
@@ -100,6 +101,81 @@ static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
   }
   for (size_t i = 0; i < 32; ++i) assert(dst[ds * dh + i] == 0xee);
   free(src); free(dst);
+#endif
+}
+
+static void pixNv12(void)
+{
+  assert(kPianoPixWidth == 1920 && kPianoPixHeight == 1080 && kPianoPixFps == 30);
+  assert(pianoNv12FrameValid(1920, 1080, 1920, 1920ULL * 1080 * 3 / 2));
+  assert(pianoNv12FrameValid(1920, 1080, 2048, 2048ULL * 1080 * 3 / 2));
+  assert(!pianoNv12FrameValid(0, 1080, 1920, 0));
+  assert(!pianoNv12FrameValid(1919, 1080, 1920, 1920ULL * 1080 * 3 / 2));
+  assert(!pianoNv12FrameValid(1920, 1079, 1920, 1920ULL * 1079 * 3 / 2));
+  assert(!pianoNv12FrameValid(1920, 1080, 1918, 1918ULL * 1080 * 3 / 2));
+  assert(!pianoNv12FrameValid(1920, 1080, 1920, 1920ULL * 1080 * 3 / 2 - 1));
+
+  // Centre crop stays on even coordinates for 4:2:0 subsampling.
+  PianoOutputRect same = pianoNv12Crop(1920, 1080, 1280, 720);
+  assert(same.x == 0 && same.y == 0 && same.width == 1920 && same.height == 1080);
+  PianoOutputRect vga = pianoNv12Crop(1920, 1080, 640, 480);
+  assert(vga.x == 240 && vga.y == 0 && vga.width == 1440 && vga.height == 1080);
+  assert(!(vga.x & 1) && !(vga.y & 1) && !(vga.width & 1) && !(vga.height & 1));
+  PianoOutputRect tall = pianoNv12Crop(1280, 720, 720, 1280);
+  assert(!(tall.x & 1) && !(tall.y & 1) && !(tall.width & 1) && !(tall.height & 1));
+
+  // Row copy honors unequal source and destination pitches and leaves padding untouched.
+  enum { rowW = 8, rows = 4, ss = 12, ds = 16 };
+  uint8_t src[ss * rows], dst[ds * rows + 8];
+  memset(src, 0x33, sizeof src);
+  memset(dst, 0xa5, sizeof dst);
+  for (unsigned y = 0; y < rows; ++y)
+    for (unsigned x = 0; x < rowW; ++x) src[y * ss + x] = (uint8_t)(y * 16 + x);
+  pianoCopyRows(src, ss, dst, ds, rowW, rows);
+  for (unsigned y = 0; y < rows; ++y) {
+    for (unsigned x = 0; x < rowW; ++x) assert(dst[y * ds + x] == (uint8_t)(y * 16 + x));
+    for (unsigned x = rowW; x < ds; ++x) assert(dst[y * ds + x] == 0xa5);
+  }
+  for (unsigned i = 0; i < 8; ++i) assert(dst[ds * rows + i] == 0xa5);
+  // Tight copy path (ss == ds == rowBytes).
+  uint8_t tightSrc[rowW * rows], tightDst[rowW * rows];
+  for (unsigned i = 0; i < sizeof tightSrc; ++i) tightSrc[i] = (uint8_t)(i ^ 0x5a);
+  memset(tightDst, 0, sizeof tightDst);
+  pianoCopyRows(tightSrc, rowW, tightDst, rowW, rowW, rows);
+  assert(memcmp(tightSrc, tightDst, sizeof tightSrc) == 0);
+
+#if defined(__APPLE__)
+  // Downscale 1080p NV12 to 720p and VGA with vImage and verify plane bounds/canaries.
+  const uint32_t sw = kPianoPixWidth, sh = kPianoPixHeight;
+  const size_t sySize = (size_t)sw * sh, suvSize = (size_t)sw * (sh / 2);
+  uint8_t *sy = malloc(sySize), *suv = malloc(suvSize);
+  assert(sy && suv);
+  memset(sy, 128, sySize);
+  memset(suv, 128, suvSize);
+  const uint32_t targets[2][2] = {{kPiano720pWidth, kPiano720pHeight}, {kPianoCompatWidth, kPianoCompatHeight}};
+  for (unsigned t = 0; t < 2; ++t) {
+    const uint32_t dw = targets[t][0], dh = targets[t][1];
+    const size_t dys = dw + 32, duvs = dw + 64;
+    uint8_t *dy = malloc(dys * dh + 16), *duv = malloc(duvs * (dh / 2) + 16);
+    assert(dy && duv);
+    memset(dy, 0xa5, dys * dh + 16);
+    memset(duv, 0xa5, duvs * (dh / 2) + 16);
+    assert(!pianoNv12Scale(sy, sw, suv, sw, sw, sh, dy, dw - 2, duv, duvs, dw, dh));
+    assert(!pianoNv12Scale(sy, sw, suv, sw, sw - 1, sh, dy, dys, duv, duvs, dw, dh));
+    assert(pianoNv12Scale(sy, sw, suv, sw, sw, sh, dy, dys, duv, duvs, dw, dh));
+    for (uint32_t y = 0; y < dh; ++y) {
+      for (uint32_t x = 0; x < dw; ++x) assert(dy[y * dys + x] == 128);
+      for (size_t x = dw; x < dys; ++x) assert(dy[y * dys + x] == 0xa5);
+    }
+    for (uint32_t y = 0; y < dh / 2; ++y) {
+      for (uint32_t x = 0; x < dw; ++x) assert(duv[y * duvs + x] == 128);
+      for (size_t x = dw; x < duvs; ++x) assert(duv[y * duvs + x] == 0xa5);
+    }
+    free(dy); free(duv);
+  }
+  free(sy); free(suv);
+#endif
+  puts("camera Spectra NV12 validation/crop/copyRows PASS");
 }
 
 static void cadence(void)
@@ -122,8 +198,7 @@ static void cadence(void)
   assert(!pianoOutputSourceFresh(999, 1000));
   assert(pianoOutputSourceFresh(source + PIANO_OUTPUT_MAX_SOURCE_AGE_NS, source));
   assert(!pianoOutputSourceFresh(source + PIANO_OUTPUT_MAX_SOURCE_AGE_NS + 1, source));
-  // The rear on the tablet (inst-v131w): a new converted frame every 66-143 ms (the CPU ISP pass). Counted from arrival, a 30 fps
-  // output never sees a stale source; counted from the start of frame (about 140-250 ms earlier) it went stale before most arrivals.
+  // A new frame arriving every 66-143 ms never looks stale when timed from arrival.
   {
     static const uint64_t gaps_ms[] = {73, 66, 143, 80, 70, 120, 66, 90, 143, 73};
     uint64_t arrival = UINT64_C(2000000000), next = arrival, stale = 0, staleSof = 0;
@@ -159,27 +234,34 @@ static void discontinuity(void)
 
 int main(void)
 {
-  PianoOutputFormat native = pianoOutputFormat(816, 459, 0), compat = pianoOutputFormat(816, 459, 1);
-  assert(native.width == 816 && native.height == 459 && native.minFps == 15 && native.maxFps == 30);
-  assert(compat.width == 640 && compat.height == 480 && compat.minFps == 15 && compat.maxFps == 30);
-  assert(pianoOutputDurationValid(0, 2, 30));
-  assert(pianoOutputDurationValid(0, 1, 30));
-  assert(pianoOutputDurationValid(1, 1, 15) && pianoOutputDurationValid(1, 1, 24));
-  assert(pianoOutputDurationValid(1, 1, 30) && pianoOutputDurationValid(1, 1001, 30000));
-  assert(!pianoOutputDurationValid(1, 1, 31) && !pianoOutputDurationValid(1, 1, 14));
-  assert(!pianoOutputDurationValid(1, INT64_MAX, INT32_MAX));
-  assert(!pianoOutputDurationValid(1, -1, 30) && !pianoOutputDurationValid(1, 1, 0));
-  assert(pianoOutputDurationValid(2, 1, 15));
-  assert(!pianoOutputDurationValid(7, 1, 15));
-  geometry(816, 459, 640, 480, 0, 60, 640, 360);
-  geometry(1020, 768, 640, 480, 1, 0, 638, 480);
-  geometry(816, 459, 816, 459, 0, 0, 816, 459);
+  assert(kPianoOutputFormatCount == 4);
+  PianoOutputFormat native = pianoOutputFormat(1920, 1080, kPianoOutputNative);
+  PianoOutputFormat vga = pianoOutputFormat(1920, 1080, kPianoOutputVga);
+  PianoOutputFormat hd720 = pianoOutputFormat(1920, 1080, kPianoOutput720p);
+  PianoOutputFormat fhd = pianoOutputFormat(1920, 1080, kPianoOutput1080p);
+  assert(native.width == 1920 && native.height == 1080 && native.minFps == 15 && native.maxFps == 15);
+  assert(vga.width == 640 && vga.height == 480 && vga.minFps == 15 && vga.maxFps == 30);
+  assert(hd720.width == 1280 && hd720.height == 720 && hd720.minFps == 15 && hd720.maxFps == 30);
+  assert(fhd.width == 1920 && fhd.height == 1080 && fhd.minFps == 15 && fhd.maxFps == 30);
+  assert(pianoOutputDurationValid(kPianoOutputNative, 2, 30));
+  assert(pianoOutputDurationValid(kPianoOutputNative, 1, 15));
+  assert(!pianoOutputDurationValid(kPianoOutputNative, 1, 30));
+  assert(pianoOutputDurationValid(kPianoOutputVga, 1, 15) && pianoOutputDurationValid(kPianoOutputVga, 1, 24));
+  assert(pianoOutputDurationValid(kPianoOutputVga, 1, 30) && pianoOutputDurationValid(kPianoOutputVga, 1001, 30000));
+  assert(pianoOutputDurationValid(kPianoOutput720p, 1, 30) && pianoOutputDurationValid(kPianoOutput1080p, 1, 30));
+  assert(!pianoOutputDurationValid(kPianoOutputVga, 1, 31) && !pianoOutputDurationValid(kPianoOutputVga, 1, 14));
+  assert(!pianoOutputDurationValid(kPianoOutputVga, INT64_MAX, INT32_MAX));
+  assert(!pianoOutputDurationValid(kPianoOutputVga, -1, 30) && !pianoOutputDurationValid(kPianoOutputVga, 1, 0));
+  assert(!pianoOutputDurationValid(kPianoOutputFormatCount, 1, 15));
+  geometry(1920, 1080, 640, 480, 0, 60, 640, 360);
+  geometry(1920, 1080, 1280, 720, 0, 0, 1280, 720);
   geometry(1280, 720, 640, 480, 0, 60, 640, 360);
   geometry(1, 1000, 640, 480, 319, 0, 1, 480);
   geometry(5, 3, 7, 5, 0, 0, 7, 4);
   cadence();
   discontinuity();
   nv12();
-  puts("camera output geometry/durations/freshness/cadence/discontinuity PASS");
+  pixNv12();
+  puts("camera output geometry/durations/freshness/cadence/discontinuity/nv12 PASS");
   return 0;
 }

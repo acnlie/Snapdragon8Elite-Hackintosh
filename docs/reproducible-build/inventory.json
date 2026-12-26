@@ -1730,8 +1730,8 @@
     },
     {
       "path": "tooling/camera/extension/PianoCameraExtension.m",
-      "old_sha256": "8e42b2f8d4e387346fc97a5df9af5dff6ad69abd57bd6ebbc0df72d26e8f9158",
-      "new_sha256": "df9360bddf9fa7b82526c895d6be99b73185a0b5af503df3909fcd475e20218c",
+      "old_sha256": "df9360bddf9fa7b82526c895d6be99b73185a0b5af503df3909fcd475e20218c",
+      "new_sha256": "54e51faafdefcc04d7a66e19c9ef1695cf7eb24b4123e2a4c2c7ea4027bed2a7",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1819,7 +1819,7 @@
     {
       "path": "tooling/k27/build-native-piano-camera.sh",
       "old_sha256": "94cf4896fa6c420fe80d21829e7d63a0541b0fef75c4bb6ce4a2042c0a660eae",
-      "new_sha256": "94cf4896fa6c420fe80d21829e7d63a0541b0fef75c4bb6ce4a2042c0a660eae",
+      "new_sha256": "7d7f3e921f7a3c99766bce581c95b8776086deeeb0667c510625f4432394b6ea",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -3178,8 +3178,8 @@
     },
     {
       "path": "drivers/PianoCamera/PianoCamera.cpp",
-      "old_sha256": "ca62978512bd7c9ec8c7383ab3e16a529c84866c4b6e7b32cbdc3f5c2cea756f",
-      "new_sha256": "a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988",
+      "old_sha256": "a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988",
+      "new_sha256": "9f9eecbda8365a772bfcb7e924cb60fc69af497565057c363b2a57b75e4f1ecd",
       "source": "public-main",
       "class": "A",
       "status": "committed"

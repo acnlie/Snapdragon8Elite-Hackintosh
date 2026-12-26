@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoCamera's portable parts against a board model:
 //   - the clock controllers and CAMSS with their gates (a load or store to CAMCC without GCC's camera AHB, to the MCLK controller
 //     without its AHB, to CCI0 or a CSID/TFE without TITAN_TOP and their clocks, to QUP2 SE1 without its clocks: a "stall", a
@@ -52,6 +52,9 @@ struct Slave {
   uint8_t shift = 0, byte = 0;
   bool reading = false, masterAck = false, present = true;
   unsigned writes = 0, starts = 0, acks = 0;
+  // faststart's injections: a sensor whose register address does not advance within a write (every value lands in the first
+  // register), or one that refuses a fourth value in one write (no acknowledge; the driver's own writes have three at most).
+  bool noAutoIncrement = false, nackFourthValue = false;
   std::function<bool()> ready;
   bool sda() const { return masterSda && !sdaLow; }
   bool scl() const { return masterScl && !sclLow; }
@@ -102,8 +105,12 @@ struct Slave {
       if (bits == 8) {
         if (wbytes == 0) pointer = uint16_t(shift << 8);
         else if (wbytes == 1) pointer = uint16_t(pointer | shift);
-        else {
-          reg[pointer++] = shift;
+        else if (wbytes >= 5 && nackFourthValue) {
+          st = ignore;
+          break;
+        } else {
+          reg[pointer] = shift;
+          if (!noAutoIncrement) ++pointer;
           ++writes;
         }
         ++wbytes;
@@ -174,7 +181,8 @@ struct Board {
   bool titanStuck = false, rearAbsent = false, frontAbsent = false, sdaStuck = false, pllNoLock = false;
   bool requireMxc = false, mxcVoted = false;   // CAMCC stalls without MXC (the tablet's case is unknown: the strict model)
   uint16_t rearId = 0x38e1, frontId = 0x5632;
-  int vrmFail = -1, wrongMv = -1;
+  int pmicFail = -1;
+  int vrmFail = -1, vrmEnableTimeout = -1, vrmDisableFailure = -1, wrongMv = -1;
   uint16_t wrongMvValue = 0;
   bool noCmdDb[kRailCount] = {};
   // PMIC
@@ -187,6 +195,13 @@ struct Board {
   // CCI
   std::vector<uint32_t> queue[2];
   std::vector<uint32_t> readFifo;
+  enum class FocusFault { none, nack, timeout, noReset, moveTimeout };
+  FocusFault focusFault = FocusFault::none;
+  bool focusStuck = false, focusNoHalt = false;
+  unsigned focusTraffic = 0, sensorAfterFocusFault = 0, focusRecoveries = 0;
+  unsigned focusDac = 0, focusReads = 0;
+  std::vector<std::vector<uint8_t>> focusWrites;
+  std::vector<uint64_t> focusWriteAt;
   unsigned railVotes = 0;
   std::vector<std::string> vrmLog;
   // Level 3: CAMCC PLL0, the CAMSS blocks, the SMMU, the frame buffer, the frames.
@@ -207,6 +222,19 @@ struct Board {
       if (events[i] == what) return long(i);
     return -1;
   }
+  // The pixel path (CameraPix.h): each sensor's full CSID and TFE, the TFE's power domain, PLL and clocks. The address update is
+  // modelled as a shadow (one armed target, consumed by the next frame; a frame without one is not written).
+  bool pixGdscStuck = false, pixPllNoLock = false, pixNoBufDone = false, pixCsidResetStuck = false, pixArmed = false, pixRupPending = false;
+  uint32_t pixArmedY = 0, pixArmedC = 0, pixActiveGain[3] = {68, 68, 68};   // the gains latched by the last register update (G, B, R)
+  unsigned pixFramesWritten = 0, pixFramesDropped = 0, pixRearmed = 0;
+  uint64_t pixNextFrameAt = 0;
+  uint32_t pixTint[2] = {1024, 1024};   // the scene's red and blue relative to green (Q10) as the sensor sees it
+  std::vector<uint32_t> pixTargets;     // the Y address (>> 8) of every frame written
+  uint8_t pixLast[3] = {};              // the last frame's Y, Cb, Cr
+  // The rear lens for autofocus: with pixLensPeak >= 0 the luma carries a 4-pixel texture whose amplitude falls off with the
+  // distance of the actuator's code from it (none within 25 ms of a move: the lens is travelling).
+  int pixLensPeak = -1;
+  unsigned pixLensWidth = 90, pixLensAmp = 60, pixLastAmp = 0;
   uint64_t memPa = 0x880003000ull, tablePa = 0x8f0007000ull;   // non-2MiB-aligned bases to exercise 4 KiB L3 pages
   std::vector<uint8_t> mem;
   std::vector<uint64_t> memPagePas;
@@ -229,6 +257,8 @@ struct Board {
   uint64_t sceneEg[2] = {0, 0};    // exposure x gain / 1x as latched for the frame being written
   unsigned sceneEgSet[2] = {0, 0};
   bool sceneBlack = false;         // no light at all: the black level whatever the controls
+  unsigned highlightColumns = 0;  // optional bright patch on the left, under the same controls
+  uint64_t highlightScene = 0;
   uint64_t controlsEg(bool rear) const
   {
     const Slave &s = rear ? rearSlave : frontSlave;
@@ -290,6 +320,14 @@ struct Board {
     r[kSmmu + 0x24] = 6u << 28 | 83;   // the tablet's (PianoVideo's survey: 128 pages, 83 banks)
     r[kSmmu + 0x28] = 2u << 4 | 1u << 12;
     r[kSmmu] = 0x002d0406;             // c1's SCR0 (USFCFG set: an unmatched stream faults)
+    // The pixel path's branches and sources off, its PLLs unconfigured.
+    for (const pix::TfeFacts &t : pix::kTfe) {
+      for (uint32_t o : t.branch) r[kCamCc + o] = 0x80000000u;
+      r[kCamCc + t.rcg] = 0x80000000u;
+      r[kCamCc + t.rcg + 4] = 0;
+      for (uint32_t o = 0; o <= 0x30; o += 4) r[kCamCc + t.pll + o] = 0;
+    }
+    r[kCamCc + pix::kCamnocRtTfeMain[2]] = 0x80000000u;
     // Level 3's other CAMCC branches, PLL0 off
     for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo}) r[kCamCc + o] = 0x80000000u;
     for (uint32_t o = 0; o <= 0x30; o += 4) r[kCamCc + kCcPll0 + o] = 0;
@@ -341,8 +379,30 @@ struct Board {
   {
     for (const Block &b : kBlocks)
       if (inRange(pa, b.pa, 0x1000)) return true;
+    if (pixBlock(pa) >= 0) return true;
     return inRange(pa, kCci0, kCci0Bytes) || inRange(pa, kTfeLite0, kTfeLiteBytes) || inRange(pa, csiphyBase(1), kCsiphyBytes) ||
            inRange(pa, csiphyBase(4), kCsiphyBytes);
+  }
+  // 0/1: the full CSID of TFE 0/1; 2/3: TFE 0/1 itself; -1: neither.
+  int pixBlock(uint64_t pa) const
+  {
+    for (int n = 0; n < 2; ++n) {
+      if (inRange(pa, pix::kTfe[n].csid, pix::kCsidFullBytes)) return n;
+      if (inRange(pa, pix::kTfe[n].tfe, pix::kTfeFullBytes)) return 2 + n;
+    }
+    return -1;
+  }
+  bool pixGdscOn(unsigned n) const { return v(kCamCc + pix::kTfe[n].gdsc) & kGdscPwrOn; }
+  bool pixPllRunning(unsigned n) const
+  {
+    const uint64_t p = kCamCc + pix::kTfe[n].pll;
+    return (v(p) & kPllLockDet) && (v(p) & kPllOutctrl) && (v(p + kPllOpmode) & 1u) && (v(p + kTaycanUserCtl) & kPllOutputs) == kPllOutputs;
+  }
+  bool pixWmEnabled() const
+  {
+    for (const pix::TfeFacts &t : pix::kTfe)
+      if ((v(t.tfe + pix::wm(pix::kWmFdY)) | v(t.tfe + pix::wm(pix::kWmFdC))) & pix::kWmEnable) return true;
+    return false;
   }
   // Whether an access to pa would complete on the real bus: every block's register access with its block's clocks, its power
   // domain and the votes under them held.
@@ -354,6 +414,15 @@ struct Board {
     if (inRange(pa, kMclkCc, kMclkCcBytes) && !gccClockOn(v(kGcc + kGccMclkAhb))) return "the MCLK controller without its AHB";
     const bool camAhb = gccClockOn(v(kGcc + kGccCameraAhb)) && titan() && running(kCamCc + kCcCamTopAhb);
     if (inRange(pa, kCci0, kCci0Bytes) && !(camAhb && running(kCamCc + kCcCci0))) return "CCI0 unpowered or unclocked";
+    if (const int block = pixBlock(pa); block >= 0) {
+      const pix::TfeFacts &t = pix::kTfe[block & 1];
+      if (block < 2) return camAhb && running(kCamCc + pix::kCsidBranch) ? nullptr : "a full CSID unpowered or unclocked";
+      if (!(camAhb && pixGdscOn(block & 1) && running(kCamCc + t.branch[0]) && running(kCamCc + t.branch[2])))
+        return "a TFE without its power domain, main clock or fast AHB";
+      if (pa - t.tfe >= 0x6000 && !(running(kCamCc + t.branch[1]) && running(kCamCc + t.branch[3])))
+        return "a TFE image module without the Bayer clocks";
+      return nullptr;
+    }
     for (const Block &b : kBlocks)
       if (inRange(pa, b.pa, 0x1000) && !(camAhb && running(kCamCc + b.branch))) return "a CAMSS block unpowered or unclocked";
     if (inRange(pa, kTfeLite0, kTfeLiteBytes) && !(camAhb && running(kCamCc + kCcIfeLite) && running(kCamCc + kCcIfeLiteAhb)))
@@ -375,6 +444,10 @@ struct Board {
       return 0xffffffffu;
     }
     if (inRange(pa, kTlmm, 0x200000) && (pa & 0xfff) == 4) return ioValue(pa);
+    for (const pix::TfeFacts &t : pix::kTfe) {
+      if (pa == t.csid) return 0x90800000u;   // HW_VERSION
+      if (pa == t.tfe) return 0x90800001u;
+    }
     if (pa == kCci0 + cciReadData(kCciMaster)) {
       if (readFifo.empty()) return 0;
       const uint32_t w = readFifo.front();
@@ -443,7 +516,7 @@ struct Board {
     }
     return false;
   }
-  bool wmEnabled() const { return v(kTfeLite0 + kWm0 + kWmCfg) & kWmEnable; }
+  bool wmEnabled() const { return (v(kTfeLite0 + kWm0 + kWmCfg) & kWmEnable) || pixWmEnabled(); }
   bool cameraNocUp() const
   {
     return mm1On && (v(kGcc + kGccCameraHfAxi) & kCbcrEnable) && running(kCamCc + kCcCamnocRtAxi);
@@ -536,6 +609,44 @@ struct Board {
     }
     if (inRange(pa, kCci0, kCci0Bytes)) return cciWrite(uint32_t(pa - kCci0), value);
     if (inRange(pa, kCsidLite0, kCsidLiteBytes)) return csidWrite(uint32_t(pa - kCsidLite0), value);
+    if (const int block = pixBlock(pa); block >= 0) {
+      const pix::TfeFacts &t = pix::kTfe[block & 1];
+      if (block < 2) return pixCsidWrite(unsigned(block), uint32_t(pa - t.csid), value);
+      if ((pa == t.tfe + pix::wm(pix::kWmFdY) || pa == t.tfe + pix::wm(pix::kWmFdC)) && !(value & pix::kWmEnable) && (v(pa) & pix::kWmEnable))
+        events.push_back("pix wm off");
+      r[pa] = value;
+      return;
+    }
+    for (unsigned n = 0; n < 2; ++n) {
+      const pix::TfeFacts &t = pix::kTfe[n];
+      const uint64_t p = kCamCc + t.pll, g = kCamCc + t.gdsc;
+      if (pa == p || pa == p + kPllOpmode) {
+        r[pa] = value;
+        const uint32_t mode = v(p), op = v(p + kPllOpmode);
+        const bool lock = (mode & kPllResetN) && (op & 1u) && v(p + kTaycanL) == pix::kTfePllL && v(p + kTaycanAlpha) == pix::kTfePllAlpha &&
+                          v(p + kTaycanConfigCtl) == kPll0ConfigCtl && mxcVoted && !pixPllNoLock;
+        r[p] = (mode & ~kPllLockDet) | (lock ? kPllLockDet : 0);
+        return;
+      }
+      if (pa == g) {
+        const bool wasOn = pixGdscOn(n);
+        r[pa] = value;
+        if (!(value & kGdscCollapse) && titan() && !pixGdscStuck) {
+          r[pa] |= kGdscPwrOn;
+          r[pa + 4] = kGdscCfgUpDone;
+        } else {
+          if (wasOn) {
+            events.push_back("tfe gdsc off");
+            if (pixWmEnabled()) violations.push_back("a TFE's power domain collapsed with its write masters enabled");
+            if (running(kCamCc + t.branch[0])) violations.push_back("a TFE's power domain collapsed with its main clock running");
+            for (auto it = r.begin(); it != r.end();) it = inRange(it->first, t.tfe, pix::kTfeFullBytes) ? r.erase(it) : std::next(it);
+          }
+          r[pa] &= ~kGdscPwrOn;
+          r[pa + 4] = (value & kGdscCollapse) ? kGdscCfgDownDone : 0;
+        }
+        return;
+      }
+    }
     if (pa == kCamCc + kCcPll0 || pa == kCamCc + kCcPll0 + kPllOpmode) {
       r[pa] = value;
       const uint64_t p = kCamCc + kCcPll0;
@@ -585,7 +696,10 @@ struct Board {
       const unsigned src = rcgSource(v(pa + kRcgCfg));
       bool camcc = false;   // level 3's sources only (level 2's found-on-a-PLL slow AHB keeps its old model)
       for (const L3Rcg &l : kL3Rcgs) camcc = camcc || pa == kCamCc + (l.off ? l.off : kCcCsi1TimerRcg) || pa == kCamCc + kCcCsi4TimerRcg;
+      camcc = camcc || pa == kCamCc + pix::kCsidRcg;
       uint32_t x = (value & kRcgUpdate) && camcc && src >= 1 && src <= 3 && !pll0Running() ? value : value & ~kRcgUpdate;
+      for (unsigned n = 0; n < 2; ++n)   // a TFE source switched to its PLL's even output: only with that PLL running
+        if (pa == kCamCc + pix::kTfe[n].rcg && (value & kRcgUpdate) && src == 6 && !pixPllRunning(n)) x = value;
       if ((value & kRcgRootEn) && !(inRange(pa, kMclkCc, kMclkCcBytes) && src == 0 && !mclkXo())) x &= ~kRcgRootOff;
       else x |= kRcgRootOff;
       r[pa] = x;
@@ -607,8 +721,11 @@ struct Board {
       if (pa == kGcc + o) return true;
     for (const Reg &b : kCcBranches)
       if (pa == kCamCc + b.off) return true;
-    for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo})
+    for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo, pix::kCamnocRtTfeMain[2]})
       if (pa == kCamCc + o) return true;
+    for (const pix::TfeFacts &t : pix::kTfe)
+      for (uint32_t o : t.branch)
+        if (pa == kCamCc + o) return true;
     for (unsigned n = 0; n < kMclkCount; ++n)
       if (pa == kMclkCc + mclkBranch(n)) return true;
     return false;
@@ -617,6 +734,8 @@ struct Board {
   {
     for (const Reg &c : kCcRcgs)
       if (pa == kCamCc + c.off) return true;
+    for (const pix::TfeFacts &t : pix::kTfe)
+      if (pa == kCamCc + t.rcg) return true;
     for (unsigned n = 0; n < kMclkCount; ++n)
       if (pa == kMclkCc + mclkRcg(n)) return true;
     return false;
@@ -630,6 +749,18 @@ struct Board {
       return v(kMclkCc + kMclkPll) & kPllLockDet;
     for (unsigned n = 0; n < kMclkCount; ++n)   // an MCLK from the XO (and the MCLK PLL's reference): GCC's camera XO (the tablet's)
       if (pa == kMclkCc + mclkBranch(n) && !mclkXo()) return false;
+    // The pixel path's: a TFE's own branches only with its power domain on and their source running (its PLL's even output).
+    for (unsigned n = 0; n < 2; ++n) {
+      const pix::TfeFacts &t = pix::kTfe[n];
+      for (unsigned i = 0; i < pix::kTfeBranches; ++i) {
+        if (pa != kCamCc + t.branch[i]) continue;
+        if (!titan() || (i < 4 && !pixGdscOn(n))) return false;
+        if (i == 2 || i == 3) return true;   // the fast AHB branches: the shared AHB source
+        const unsigned src = rcgSource(v(kCamCc + t.rcg + kRcgCfg));
+        return src == 0 || (src == 6 && pixPllRunning(n));
+      }
+    }
+    if (pa == kCamCc + pix::kCamnocRtTfeMain[2]) return titan();
     // Level 3's branches: under TITAN_TOP, and only with their source running (a PLL0 output needs PLL0).
     if (inRange(pa, kCamCc, kCamCcBytes))
       if (const uint32_t rcg = rcgOfBranch(uint32_t(pa - kCamCc))) {
@@ -643,6 +774,7 @@ struct Board {
   {
     switch (off) {
     case kCcCsiphy1: case kCcCsiphy4: case kCcIfeLiteCphyRx: case kCcCsidCsiphyRx: return kCcCphyRxRcg;
+    case kCcCsid: return kCcCsidRcg;
     case kCcCsi1Timer: return kCcCsi1TimerRcg;
     case kCcCsi4Timer: return kCcCsi4TimerRcg;
     case kCcCamnocRtAxi: case kCcCamnocNrtAxi: return kCcCamnocRtAxiRcg;
@@ -672,12 +804,173 @@ struct Board {
     for (auto it = r.begin(); it != r.end();) {
       const uint64_t pa = it->first;
       const bool camss = inRange(pa, kCsidLite0, kCsidLiteBytes) || inRange(pa, kTfeLite0, kTfeLiteBytes) ||
-                         inRange(pa, csiphyBase(1), kCsiphyBytes) || inRange(pa, csiphyBase(4), kCsiphyBytes);
+                         inRange(pa, csiphyBase(1), kCsiphyBytes) || inRange(pa, csiphyBase(4), kCsiphyBytes) || pixBlock(pa) >= 0;
       it = camss ? r.erase(it) : std::next(it);
     }
     aupFifo.clear();
     rupPending = false;
     nextFrameAt = 0;
+    pixArmed = pixRupPending = false;
+    pixNextFrameAt = 0;
+  }
+  // ------------------------------------------------------------------------------------------- the pixel path's blocks
+  void pixCsidWrite(unsigned n, uint32_t off, uint32_t value)
+  {
+    const pix::TfeFacts &t = pix::kTfe[n];
+    const uint64_t c = t.csid;
+    switch (off) {
+    case pix::kCsidRstCmd:
+      events.push_back("pix csid reset");
+      if (!pixCsidResetStuck) r[c + pix::kCsidTopStatus] |= pix::kCsidTopRstDone;
+      pixArmed = pixRupPending = false;
+      return;
+    case pix::kCsidTopClear: r[c + pix::kCsidTopStatus] &= ~value; return;
+    case pix::kCsidBufClear: r[c + pix::kCsidBufStatus] &= ~value; return;
+    case pix::kCsidRxClear: r[c + pix::kCsidRxStatus] &= ~value; return;
+    case pix::kCsidIppClear: r[c + pix::kCsidIppStatus] &= ~value; return;
+    case pix::kCsidIrqCmd: return;
+    case pix::kCsidRupAupSet:
+      if (!(value & 1u)) return;
+      if (v(c + pix::kCsidAupCmd) & pix::kCsidRupAupIpp) {   // the write masters' addresses become the next frame's
+        if (pixArmed) ++pixRearmed;
+        pixArmed = true;
+        pixArmedY = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageAddr);
+        pixArmedC = v(t.tfe + pix::wm(pix::kWmFdC) + pix::kWmImageAddr);
+        r[c + pix::kCsidAupCmd] = 0;
+      }
+      if (v(c + pix::kCsidRupCmd) & pix::kCsidRupAupIpp) {
+        pixRupPending = true;
+        r[c + pix::kCsidRupCmd] = 0;
+      }
+      return;
+    case pix::kCsidIppCtrl:
+      if (!(value & 1u) && (v(c + off) & 1u)) events.push_back("ipp stop");
+      r[c + off] = value;
+      return;
+    default: r[c + off] = value; return;
+    }
+  }
+  // The stream of TFE n: its sensor on, the PHY ready, the full CSID's RX and IPP port as the plan writes them (the CFA order the
+  // sensor sends with its orientation), every clock, the TFE's modules and both write masters on, the camera NoC up.
+  bool pixStreamReady(unsigned n) const
+  {
+    const pix::TfeFacts &t = pix::kTfe[n];
+    const bool rear = n == 0;
+    const unsigned phy = rear ? 1 : 4;
+    const Slave &sl = rear ? rearSlave : frontSlave;
+    auto it = sl.reg.find(0x0100);
+    const bool sensorOn = it != sl.reg.end() && (it->second & 1) && !sensorMute && sensorReady(rear) &&
+                          (!rear || rcgSource(v(kMclkCc + mclkRcg(1) + kRcgCfg)) == 3);
+    if (!titan() || !sensorOn || !pixGdscOn(n)) return false;
+    for (uint32_t o : t.branch)
+      if (!running(kCamCc + o)) return false;
+    if (!running(kCamCc + pix::kCsidBranch) || !running(kCamCc + pix::kCsidRxBranch) || !running(kCamCc + kCcCamnocRtAxi) ||
+        !(v(kGcc + kGccCameraHfAxi) & kCbcrEnable) || !mm1On || !phyReady(phy))
+      return false;
+    const unsigned flip = rear && sl.reg.count(0x0101) ? sl.reg.at(0x0101) & 3u : 0;
+    const uint32_t bayer = rear ? pix::kRearBayerByFlip[flip] : uint32_t(kPianoCameraBGGR);
+    const uint64_t c = t.csid, f = t.tfe;
+    if (v(c + pix::kCsidRxCfg0) != csidRxCfg0(4, phy) || v(c + pix::kCsidIppCfg0) != pix::ippCfg0(true) || v(c + pix::kCsidIppCtrl) != 1 ||
+        v(c + pix::kCsidIppPixStore) != 9 || v(c + pix::kCsidIppCamifFrameCfg) != pix::kIppCfa[bayer] << 24)
+      return false;
+    for (uint32_t o : {pix::kDemuxEn, pix::kWbEn, 0x7760u, pix::kCstEn, pix::kGlutEn})
+      if (v(f + o) != 1) return false;
+    return v(f + pix::wm(pix::kWmFdY)) == pix::kWmEnable && v(f + pix::wm(pix::kWmFdC)) == pix::kWmEnable;
+  }
+  void dmaFill(uint64_t bus, uint64_t bytes, uint8_t even, uint8_t odd)
+  {
+    while (bytes) {
+      const uint64_t page = bus & ~0xfffull, n = std::min<uint64_t>(bytes, page + 4096 - bus);
+      const uint64_t pa = smmuTranslate(page);
+      auto it = pa ? paToPageIdx.find(pa & ~0xfffull) : paToPageIdx.end();
+      if (it == paToPageIdx.end()) {
+        ++smmuFaults;
+        if (pa) violations.push_back("a write master store outside the frame buffer");
+      } else {
+        const size_t base = size_t(it->second) * 4096u + size_t(bus & 0xfffu);
+        for (uint64_t i = 0; i < n; ++i) mem[base + i] = ((bus + i) & 1) ? odd : even;
+      }
+      bus += n;
+      bytes -= n;
+    }
+  }
+  void dmaFill4(uint64_t bus, uint64_t bytes, uint8_t high, uint8_t low)
+  {
+    while (bytes) {
+      const uint64_t page = bus & ~0xfffull, n = std::min<uint64_t>(bytes, page + 4096 - bus);
+      const uint64_t pa = smmuTranslate(page);
+      auto it = pa ? paToPageIdx.find(pa & ~0xfffull) : paToPageIdx.end();
+      if (it == paToPageIdx.end()) {
+        ++smmuFaults;
+        if (pa) violations.push_back("a write master store outside the frame buffer");
+      } else {
+        const size_t base = size_t(it->second) * 4096u + size_t(bus & 0xfffu);
+        for (uint64_t i = 0; i < n; ++i) mem[base + i] = ((bus + i) & 3) < 2 ? high : low;
+      }
+      bus += n;
+      bytes -= n;
+    }
+  }
+  static uint8_t pixEncode(uint64_t linear)   // the tone curve the plan loads (the port's contrast), 10 bits in, 8 out
+  {
+    const uint32_t l = uint32_t(std::min<uint64_t>(linear, 1023)), seg = std::min(l / 16, 63u);
+    const uint32_t a = pix::tone(seg, pix::kDefaultContrast), b = pix::tone(seg + 1, pix::kDefaultContrast);
+    return uint8_t(std::min((a + (b - a) * (l - seg * 16) / 16) / 4, 255u));
+  }
+  // One NV12 frame of a flat scene into the armed slot: the scene under the sensor's controls of the frame before, the gains the
+  // last register update latched (white balance x digital gain), the tone curve, full-range BT.601.
+  void pixProduce(unsigned n)
+  {
+    const pix::TfeFacts &t = pix::kTfe[n];
+    const uint64_t c = t.csid;
+    const bool rear = n == 0;
+    r[c + pix::kCsidIppStatus] |= pix::kIppSof;
+    r[c + pix::kCsidTopStatus] |= pix::kCsidTopIpp;
+    if (pixRupPending) {
+      r[c + pix::kCsidIppStatus] |= pix::kIppRupDone;
+      pixRupPending = false;
+      pixActiveGain[0] = v(t.tfe + pix::kWbGainG);
+      pixActiveGain[1] = v(t.tfe + pix::kWbGainB);
+      pixActiveGain[2] = v(t.tfe + pix::kWbGainR);
+    }
+    const unsigned si = rear ? 0 : 1;
+    const uint64_t eg = sceneEgSet[si] ? sceneEg[si] : controlsEg(rear);
+    sceneEg[si] = controlsEg(rear);
+    sceneEgSet[si] = 1;
+    if (!pixArmed) {
+      ++pixFramesDropped;
+      return;
+    }
+    pixArmed = false;
+    const uint32_t cfg0 = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageCfg0), width = cfg0 & 0xffffu, height = cfg0 >> 16;
+    const uint32_t stride = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageCfg2);
+    const uint64_t raw = sceneBlack ? 0 : scene[si] ? std::min<uint64_t>(scene[si] * eg / 1000, 959) : 236;   // above black, 10 bits
+    const uint64_t green = raw * 1023 / 959;
+    const int G = pixEncode(green * pixActiveGain[0] / 68), B = pixEncode(green * pixTint[1] / 1024 * pixActiveGain[1] / 68),
+              R = pixEncode(green * pixTint[0] / 1024 * pixActiveGain[2] / 68);
+    const int Y = (306 * R + 601 * G + 117 * B) / 1024;
+    pixLast[0] = uint8_t(Y);
+    pixLast[1] = uint8_t(std::clamp(128 + (-173 * R - 339 * G + 512 * B) / 1024, 0, 255));
+    pixLast[2] = uint8_t(std::clamp(128 + (512 * R - 429 * G - 83 * B) / 1024, 0, 255));
+    cachedPage = ~0ull;
+    (void)width;
+    pixLastAmp = 0;
+    if (rear && pixLensPeak >= 0 && (focusWriteAt.empty() || now - focusWriteAt.back() >= 25000)) {
+      const int64_t d = int64_t(focusDac) - pixLensPeak, w2 = int64_t(pixLensWidth) * pixLensWidth;
+      pixLastAmp = unsigned(std::min<int64_t>({int64_t(pixLensAmp) * w2 / (w2 + d * d), Y, 255 - Y}));
+    }
+    if (pixLastAmp)
+      dmaFill4(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, uint8_t(Y + pixLastAmp), uint8_t(Y - pixLastAmp));
+    else
+      dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
+    dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
+    pixTargets.push_back(pixArmedY);
+    r[c + pix::kCsidIppStatus] |= pix::kIppEof;
+    if (!pixNoBufDone) {
+      r[c + pix::kCsidBufStatus] |= pix::kCsidBufIppFd;
+      r[c + pix::kCsidTopStatus] |= pix::kCsidTopBufDone;
+    }
+    ++pixFramesWritten;
   }
   void csidWrite(uint32_t off, uint32_t value)
   {
@@ -839,12 +1132,14 @@ struct Board {
     sceneEgSet[si] = 1;
     const uint64_t lit = scene[si] * eg / 1000;
     const unsigned sceneValue = sceneBlack ? 64 : scene[si] ? unsigned(64 + (lit > 959 ? 959 : lit)) : 300;
+    const unsigned highlightValue = unsigned(64 + std::min<uint64_t>(highlightScene * eg / 1000, 959));
     for (unsigned y = 0; y < height; ++y)
       for (unsigned x = 0; x < width; x += 4) {
         uint8_t g[5] = {};
         for (unsigned k = 0; k < 4; ++k) {
           const unsigned px = x + k, pos = (y & 1u) * 2 + (px & 1u);
-          const unsigned val = bars ? rgb[px * 8 / width][pos] : (sceneValue + pos > 1023 ? 1023 : sceneValue + pos);
+          const unsigned value = px < highlightColumns ? highlightValue : sceneValue;
+          const unsigned val = bars ? rgb[px * 8 / width][pos] : std::min(value + pos, 1023u);
           g[k] = uint8_t(val >> 2);
           g[4] |= uint8_t((val & 3u) << (2 * k));
         }
@@ -857,6 +1152,16 @@ struct Board {
   }
   void tick()
   {
+    const int pixStream = pixStreamReady(0) ? 0 : pixStreamReady(1) ? 1 : -1;
+    if (pixStream < 0) {
+      pixNextFrameAt = 0;
+    } else {
+      if (!pixNextFrameAt) pixNextFrameAt = now + 33333;
+      while (now >= pixNextFrameAt) {
+        pixProduce(unsigned(pixStream));
+        pixNextFrameAt += 33333;
+      }
+    }
     if (!streamReady()) {
       nextFrameAt = 0;
       return;
@@ -877,6 +1182,11 @@ struct Board {
   {
     const unsigned m = kCciMaster;
     if (off == kCciResetCmd) {
+      if (focusStuck && value == kCciResetM1) {
+        ++focusRecoveries;
+        if (focusFault == FocusFault::noReset) return;
+      }
+      focusStuck = false;
       queue[0].clear();
       queue[1].clear();
       r[kCci0 + kCciIrqStatus] |= kCciRstDone;
@@ -884,7 +1194,7 @@ struct Board {
       return;
     }
     if (off == kCciHaltReq) {
-      r[kCci0 + kCciIrqStatus] |= cciHaltAck(m);
+      if (!focusStuck || !focusNoHalt) r[kCci0 + kCciIrqStatus] |= cciHaltAck(m);
       return;
     }
     if (off == kCciIrqClear) {
@@ -925,6 +1235,32 @@ struct Board {
           bytes.push_back(uint8_t(queue[q][word] >> (8 * (b % 4))));
         }
         i += (count + 1 + 3) / 4 - 1;
+        if (address == 0x0c) {
+          ++focusTraffic;
+          if (q || !railOn(kRailRearAfvdd) || ldo[kRailRearAfvdd].mv != 2800 || !railOn(kRailRearVddio) ||
+              ldo[kRailRearVddio].mv != 1800 || at[tRearAfvdd] < 0 || at[tRearVddio] - at[tRearAfvdd] < 10000 ||
+              int64_t(now) - at[tRearVddio] < 2000) violations.push_back("GT9764 queue or rail sequence");
+          const unsigned dac = count == 3 ? unsigned(bytes[1]) * 256 + bytes[2] : 0;
+          if (focusFault == FocusFault::timeout || focusFault == FocusFault::noReset ||
+              (focusFault == FocusFault::moveTimeout && !focusRecoveries && dac)) {
+            if (focusFault == FocusFault::moveTimeout) focusDac = dac;   // the slave received it before the lost report
+            focusStuck = true;
+            return;   // no report, queue words still occupied
+          }
+          if (focusFault == FocusFault::nack) {
+            focusStuck = true;
+            status |= cciNack(m, q) | (1u << 13);
+            break;
+          }
+          if (count == 1) CHECK(bytes[0] == 0x03);
+          else {
+            if (count == 3) focusDac = dac;
+            focusWrites.push_back(bytes);
+            focusWriteAt.push_back(now);
+          }
+          continue;
+        }
+        if (focusTraffic && focusFault != FocusFault::none && focusRecoveries) ++sensorAfterFocusFault;
         if (address != rearSlave.address || !sensorReady(true)) {
           error = true;
           status |= cciNack(m, q) | (1u << 13);
@@ -934,18 +1270,25 @@ struct Board {
         for (unsigned b = 2; b < count; ++b) rearSlave.reg[rearSlave.pointer++] = bytes[b];
       } else if (cmd == kCciRead) {
         const unsigned count = (w >> 4) & 0xf;
-        if (address != rearSlave.address || !sensorReady(true)) {
+        if (address != 0x0c && (address != rearSlave.address || !sensorReady(true))) {
           error = true;
           status |= cciNack(m, q) | (1u << 13);
           break;
         }
         std::vector<uint8_t> data = {uint8_t(address << 1 | 1)};
-        for (unsigned b = 0; b < count; ++b) {
-          const uint16_t p = rearSlave.pointer++;
-          uint8_t val = rearSlave.reg.count(p) ? rearSlave.reg[p] : 0;
-          if (p == 0x0000) val = uint8_t(rearId >> 8);
-          if (p == 0x0001) val = uint8_t(rearId);
-          data.push_back(val);
+        if (address == 0x0c) {
+          CHECK(q == 1 && count == 2);
+          ++focusReads;
+          data.push_back(uint8_t(focusDac >> 8));
+          data.push_back(uint8_t(focusDac));
+        } else {
+          for (unsigned b = 0; b < count; ++b) {
+            const uint16_t p = rearSlave.pointer++;
+            uint8_t val = rearSlave.reg.count(p) ? rearSlave.reg[p] : 0;
+            if (p == 0x0000) val = uint8_t(rearId >> 8);
+            if (p == 0x0001) val = uint8_t(rearId);
+            data.push_back(val);
+          }
         }
         readFifo.clear();
         for (size_t b = 0; b < data.size(); b += 4) {
@@ -980,6 +1323,7 @@ struct Board {
   }
   int pmicRead(int apid, uint8_t reg, uint8_t *value, unsigned n)
   {
+    if (reg == pmicFail) return -5;
     PmicLdo *l = byApid(apid);
     if (!l) return -5;
     for (unsigned i = 0; i < n; ++i) {
@@ -993,7 +1337,7 @@ struct Board {
   int vrm(unsigned rail, const VrmCmd *cmds, unsigned n)
   {
     ++railVotes;
-    if (int(rail) == vrmFail) return -60;
+    if (int(rail) == vrmFail || (int(rail) == vrmDisableFailure && n == 1)) return -16;
     if (!kRails[rail].voted) violations.push_back("a read-only rail voted");
     PmicLdo &l = ldo[rail];
     char line[96];
@@ -1020,7 +1364,7 @@ struct Board {
       }
     }
     vrmLog.push_back(s);
-    return 0;
+    return int(rail) == vrmEnableTimeout && n == 3 ? -60 : 0;
   }
   // The snapshot level 2 must leave unchanged: GCC/CAMCC/MCLKCC/TLMM registers and the rails' enables and modes. CCI0's own
   // registers are left as the reset made them (not compared); the PLL's lock bit is derived.
@@ -1057,7 +1401,13 @@ struct TestOps {
   std::vector<int> steps;
   unsigned gccLocks = 0, gccUnlocks = 0;
   uint32_t rd(uint64_t pa) { return b.rd(pa); }
-  void wr(uint64_t pa, uint32_t v, const char *) { b.wr(pa, v); }
+  std::function<bool(bool)> gccHook;
+  std::function<bool(uint32_t)> axiStore;
+  void wr(uint64_t pa, uint32_t v, const char *)
+  {
+    if (pa == kGcc + kGccCameraHfAxi && axiStore && !axiStore(v)) return;
+    b.wr(pa, v);
+  }
   void wrQuiet(uint64_t pa, uint32_t v)
   {
     ++b.quietStores;
@@ -1169,6 +1519,28 @@ struct TestOps {
   int cancelStep = 0;
   uint64_t cancelAtUs = 0;
   uint64_t liveSequence = 0, liveSOF = 0;
+  std::function<void(const StreamResult &)> liveHook;
+  unsigned focusRequest = kPianoCameraFocusUnknown;
+  std::vector<std::pair<uint32_t, uint32_t>> focusStates;
+  unsigned takeFocusRequest()
+  {
+    const unsigned command = focusRequest;
+    focusRequest = kPianoCameraFocusUnknown;
+    return command;
+  }
+  void focusStatus(uint32_t state, uint32_t dac) { focusStates.emplace_back(state, dac); }
+  // continuous autofocus: the live switch (machdep.piano_camera_caf) and the last report (machdep.piano_camera_af_state)
+  bool caf = true;
+  bool cafEnabled() { return caf; }
+  pianocamera::af::Report afLast;
+  uint32_t afLastDac = kPianoCameraFocusUnknown;
+  unsigned afReports = 0;
+  void afReport(const pianocamera::af::Report &r, uint32_t dac, unsigned)
+  {
+    afLast = r;
+    afLastDac = dac;
+    ++afReports;
+  }
   bool liveCancelled()
   {
     return (liveLimit && liveFrames >= liveLimit) || (cancelAtUs && b.now >= cancelAtUs) ||
@@ -1176,13 +1548,28 @@ struct TestOps {
   }
   uint64_t hostTicks() { return b.now; }
   void livePaced(uint64_t missing) { liveSkips += 1 + missing; }
-  void liveFrame(const uint8_t *, const StreamResult &, uint64_t seq, uint64_t sof, uint64_t missing)
+  void liveFrame(const uint8_t *, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
   {
     CHECK(seq > liveSequence && sof > liveSOF);
     CHECK(missing == 0 && b.aupFifo.empty());
     liveSequence = seq;
     liveSOF = sof;
     ++liveFrames;
+    if (liveHook) liveHook(result);
+  }
+  // The pixel path's frames: the NV12 payload as the kernel would copy it out.
+  unsigned pixFrames = 0;
+  uint64_t pixMissing = 0;
+  std::function<void(const uint8_t *, const pix::Geometry &, const StreamResult &)> pixHook;
+  void livePix(const uint8_t *frame, const pix::Geometry &g, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
+  {
+    CHECK(seq > liveSequence && sof > liveSOF);
+    liveSequence = seq;
+    liveSOF = sof;
+    pixMissing += missing;
+    ++pixFrames;
+    ++liveFrames;
+    if (pixHook) pixHook(frame, g, result);
   }
   uint64_t nowUs() { return b.now; }
   void msleep(unsigned ms) { udelay(ms * 1000); }
@@ -1193,9 +1580,8 @@ struct TestOps {
     r.found = true;
     r.apid = b.ldo[rail].apid;
     uint8_t st = 0, vs[2], me[2];
-    b.pmicRead(r.apid, kPmicStatus1, &st, 1);
-    b.pmicRead(r.apid, kPmicVset, vs, 2);
-    b.pmicRead(r.apid, kPmicMode, me, 2);
+    if (b.pmicRead(r.apid, kPmicStatus1, &st, 1) || b.pmicRead(r.apid, kPmicVset, vs, 2) ||
+        b.pmicRead(r.apid, kPmicMode, me, 2)) return -5;
     r.status = st;
     r.mv = uint16_t(vs[0] | vs[1] << 8);
     r.mode = me[0];
@@ -1206,7 +1592,7 @@ struct TestOps {
   bool gccLock(bool take)
   {
     (take ? gccLocks : gccUnlocks)++;
-    return true;
+    return !gccHook || gccHook(take);
   }
   // Step 202's survey (the kernel logs its controller lines).
   std::vector<Survey> surveys;
@@ -1795,6 +2181,39 @@ static void testCci()
   CHECK(c.write(0x10, w, 12) == CciResult::tooLong);
 }
 
+static void testCciAuxDeadline()
+{
+  CciModel m;
+  m.b.ldo[kRailRearAfvdd].en = m.b.ldo[kRailRearVddio].en = 0x80;
+  m.b.ldo[kRailRearAfvdd].mv = 2800;
+  m.b.ldo[kRailRearVddio].mv = 1800;
+  m.b.at[Board::tRearAfvdd] = 0;
+  m.b.at[Board::tRearVddio] = 10000;
+  m.b.now = 12000;
+  CciMaster c(CciIo{&m.b, mRd, mWr, mDelay});
+  CHECK(c.init(kCciXo100k) == CciResult::ok);
+  m.b.r[kCci0 + kCciIrqStatus] = cciQReport(0, 0) | cciQReport(1, 0);
+  m.b.focusFault = Board::FocusFault::noReset;
+  m.b.focusNoHalt = true;
+  const unsigned budget = CciMaster::kAuxPhaseUs;
+  const uint64_t start = m.b.now;
+  const uint8_t write[] = {0x03, 0x02, 0xcd};
+  gCciWrites.clear();
+  CHECK(c.startAuxWrite(0x0c, write, sizeof write, start) == CciResult::pending);
+  const std::vector<std::pair<uint32_t, uint32_t>> expected = {
+    {kCciIrqClear, cciQReport(1, 0)}, {kCciIrqGlobalClear, 1}, {cciLoad(1, 0), 0xc1}, {cciLoad(1, 0), 0xcd020339},
+    {cciLoad(1, 0), 0x108}, {cciExecCount(1, 0), 3}, {kCciQueueStart, 4},
+  };
+  CHECK(gCciWrites == expected);
+  CHECK(c.write(0x10, write, sizeof write) == CciResult::queueBusy && m.b.cciStarts == 1);
+  CHECK(c.pollAux(start + budget - 1) == CciResult::pending && !c.resets);
+  CHECK(c.pollAux(start + budget) == CciResult::pending && c.resets == 1 && c.auxCount == 3);
+  CHECK(c.pollAux(start + 2 * budget) == CciResult::pending && m.b.focusRecoveries == 1);
+  CHECK(c.pollAux(start + 3 * budget) == CciResult::resetTimeout && !c.ready && !c.auxPending());
+  CHECK(m.b.now == start && m.b.cciStarts == 1 && m.b.violations.empty());
+  CHECK(m.b.v(kCci0 + kCciIrqStatus) == cciQReport(0, 0));
+}
+
 static void testTables()
 {
   // The generated header against data/camera/MANIFEST's counts (the build passes MANIFEST's path).
@@ -2366,6 +2785,507 @@ static void testExposureLoop()
   CHECK(aeRule(s, nullptr, 1000, 0, 1, UINT64_MAX, UINT32_MAX, next) == AeVerdict::converged);
 }
 
+static void testAeHighlightBoundary()
+{
+  CHECK(!StreamOptions().aeV2);
+  AeStep sample;
+  sample.above = 160;
+  uint64_t next = 0;
+  // Preserve the legacy boundary and the original no-op steps verdict with V2 off.
+  sample.satPermille = 49;
+  CHECK(aeRule(sample, nullptr, 4096, 0, 256, 65536, 160, next) == AeVerdict::converged && next == 4096);
+  for (unsigned saturation : {50u, 250u}) {
+    sample.satPermille = saturation;
+    CHECK(aeRule(sample, nullptr, 4096, 0, 256, 65536, 160, next) == AeVerdict::steps && next == 4096);
+  }
+  sample.satPermille = 251;
+  CHECK(aeRule(sample, nullptr, 4096, 0, 256, 65536, 160, next) == AeVerdict::none && next == 1024);
+}
+
+static void testAeV2Highlights()
+{
+  constexpr uint64_t initialEv = 4096;
+  uint64_t next = 0;
+  for (unsigned saturation = 50; saturation <= 250; ++saturation) {
+    AeV2State v2;
+    AeStep sample;
+    sample.above = 160;
+    sample.satPermille = saturation;
+    CHECK(aeRule(sample, nullptr, initialEv, 0, 256, 65536, 160, next, &v2) == AeVerdict::none);
+    const uint64_t recoveredEv = next;
+    CHECK(recoveredEv == initialEv * (1000 - saturation) / 1000 && recoveredEv < initialEv);
+
+    AeStep recovered = sample;
+    recovered.above = 140;
+    recovered.satPermille = 49;
+    CHECK(aeRule(recovered, &sample, recoveredEv, initialEv, 256, 65536, 160, next, &v2) == AeVerdict::converged);
+    CHECK(next == recoveredEv);
+  }
+  AeV2State v2;
+  AeStep sample;
+  sample.above = 160;
+  sample.satPermille = 251;
+  CHECK(aeRule(sample, nullptr, initialEv, 0, 256, 65536, 160, next, &v2) == AeVerdict::none && next == 1024);
+}
+
+static void testAeV2Damping()
+{
+  constexpr uint64_t initialEv = 1u << 20;
+  constexpr uint64_t evMin = 256, evMax = 8 * initialEv;
+  AeV2State v2;
+  AeStep sample, previous;
+  uint64_t next = 0;
+  sample.above = 160;
+  CHECK(aeRule(sample, nullptr, initialEv, 0, evMin, evMax, 160, next, &v2) == AeVerdict::converged);
+  for (unsigned mean : {125u, 195u, 125u, 195u}) {
+    sample.above = mean;
+    CHECK(aeRule(sample, nullptr, initialEv, 0, evMin, evMax, 160, next, &v2) == AeVerdict::converged && next == initialEv);
+  }
+  AeV2State fresh;
+  CHECK(aeRule(sample, nullptr, initialEv, 0, evMin, evMax, 160, next, &fresh) == AeVerdict::none && next < initialEv);
+
+  // Both phases cross the hold band. Each reversal halves the maximum
+  // movement, then continued alternation holds the same exposure.
+  uint64_t ev = initialEv, prevEv = 0;
+  for (unsigned i = 0; i < 10; ++i) {
+    const bool under = i % 2;
+    sample.above = under ? 116 : 204;
+    const auto verdict = aeRule(sample, i ? &previous : nullptr, ev, prevEv, evMin, evMax, 160, next, &v2);
+    if (i < 3) {
+      CHECK(verdict == AeVerdict::none && (under ? next > ev : next < ev));
+      if (i == 1) CHECK(next - ev <= (prevEv - ev) / 2);
+      if (i == 2) CHECK(ev - next <= (ev - prevEv) / 2);
+    } else {
+      CHECK(verdict == AeVerdict::converged && next == ev);
+    }
+    previous = sample;
+    prevEv = ev;
+    ev = next;
+  }
+  sample.above = 190;
+  CHECK(aeRule(sample, &previous, ev, ev, evMin, evMax, 160, next, &v2) == AeVerdict::converged && next == ev);
+  previous = sample;
+  sample.above = 116;
+  CHECK(aeRule(sample, &previous, ev, ev, evMin, evMax, 160, next, &v2) == AeVerdict::converged && next == ev);
+  previous = sample;
+  CHECK(aeRule(sample, &previous, ev, prevEv, evMin, evMax, 160, next, &v2) == AeVerdict::none && next == ev * 160 / 116);
+  sample.satPermille = 50;
+  CHECK(aeRule(sample, &previous, ev, prevEv, evMin, evMax, 160, next, &v2) == AeVerdict::none && next < ev);
+
+  // A linear, two-level light source changes the measured mean with EV.
+  // Both phases settle at the same EV after the initial reversals.
+  v2 = {};
+  ev = 18000;
+  prevEv = 0;
+  sample.satPermille = 0;
+  for (unsigned i = 0; i < 12; ++i) {
+    sample.above = uint32_t(ev * (i % 2 ? 10 : 16) / 1000);
+    const auto verdict = aeRule(sample, i ? &previous : nullptr, ev, prevEv, evMin, evMax, 160, next, &v2);
+    if (i < 3) CHECK(verdict == AeVerdict::none);
+    else CHECK(verdict == AeVerdict::converged && next == ev);
+    previous = sample;
+    prevEv = ev;
+    ev = next;
+  }
+}
+
+static void testAeV2Bounds()
+{
+  AeV2State v2;
+  AeStep sample;
+  sample.above = 160;
+  sample.satPermille = 50;
+  uint64_t next = 0;
+  CHECK(aeRule(sample, nullptr, UINT64_MAX, 0, 1, UINT64_MAX, 160, next, &v2) == AeVerdict::none);
+  CHECK(next == UINT64_MAX - UINT64_MAX / 20 - 1);
+  sample.satPermille = 250;
+  CHECK(aeRule(sample, nullptr, UINT64_MAX, 0, 1, UINT64_MAX, 160, next, &v2) == AeVerdict::none);
+  CHECK(next == UINT64_MAX - UINT64_MAX / 4 - 1);
+  CHECK(aeRule(sample, nullptr, 2, 0, 1, UINT64_MAX, 160, next, &v2) == AeVerdict::none && next == 1);
+  CHECK(aeRule(sample, nullptr, 1, 0, 1, 1, 160, next, &v2) == AeVerdict::bright && next == 1);
+
+  sample = {};
+  CHECK(aeRule(sample, nullptr, UINT64_MAX / 2, 0, 1, UINT64_MAX, 160, next, &v2) == AeVerdict::none);
+  CHECK(next == UINT64_MAX);
+  CHECK(aeRule(sample, nullptr, UINT64_MAX, 0, 1, UINT64_MAX, 160, next, &v2) == AeVerdict::dark && next == UINT64_MAX);
+  sample.above = 400;
+  const uint64_t unit = UINT64_MAX / 7;
+  CHECK(aeRule(sample, &sample, 7 * unit, 5 * unit, 1, UINT64_MAX, 160, next, &v2) == AeVerdict::noResponse);
+
+  sample.exposure = 4266;
+  sample.gain = 2000;
+  const uint64_t ev = uint64_t(sample.exposure) * sample.gain;
+  uint32_t e = 0, g = 0;
+  CHECK(aeSplit(kRearExposure, 4266, ev - 1, e, g) && e == sample.exposure && g == sample.gain);
+  CHECK(aeSplit(kRearExposure, 4266, ev - 1, e, g, &sample) && e == 4265 && g == 2000);
+  CHECK(aeSplit(kRearExposure, 4266, ev + 1, e, g, &sample) && e == 4266 && g == 2001);
+}
+
+static void testAeV2Stream()
+{
+  // The modeled RAW10 scene starts at mean 160 with roughly 11% clipped.
+  // The same real Stream path either keeps the default exposure or recovers it.
+  auto setScene = [](L3Rig &r) {
+    r.b.scene[1] = 2;
+    r.b.highlightScene = 30;
+    r.b.highlightColumns = 352;
+  };
+  L3Rig finite;
+  setScene(finite);
+  StreamOptions options;
+  options.aeV2 = false;
+  const auto off = finite.run(Sensor::front, options);
+  CHECK(off.ok && off.cleanOff && off.ae[0].above == 160 && off.ae[0].satPermille == 107);
+  CHECK(off.aeVerdict == AeVerdict::steps && off.aeCount == 1 && off.aeWrites == 0);
+  CHECK(off.exposure == kFrontExposure.eDefault && off.gain == kFrontExposure.gDefault);
+
+  L3Rig enabled;
+  setScene(enabled);
+  options.aeV2 = true;
+  const auto on = enabled.run(Sensor::front, options);
+  CHECK(on.ok && on.cleanOff && on.ae[0].above == off.ae[0].above && on.ae[0].satPermille == off.ae[0].satPermille);
+  CHECK(on.aeVerdict == AeVerdict::converged && on.aeCount == 2 && on.aeWrites == 2 && on.ae[1].satPermille == 0);
+  CHECK(uint64_t(on.exposure) * on.gain < uint64_t(off.exposure) * off.gain);
+
+  L3Rig live;
+  setScene(live);
+  live.ops.liveLimit = 12;
+  options.live = true;
+  const auto streaming = live.run(Sensor::front, options);
+  CHECK(streaming.ok && streaming.cleanOff && streaming.aeVerdict == AeVerdict::converged && streaming.aeCount >= 2);
+  CHECK(streaming.aeWrites && uint64_t(streaming.exposure) * streaming.gain < uint64_t(off.exposure) * off.gain);
+  const uint64_t highlight = kRawBlack + live.b.highlightScene * streaming.exposure * streaming.gain / kFrontExposure.gUnit / 1000;
+  CHECK(highlight < 928);
+}
+
+static void testLiveShutterGrid()
+{
+  const auto &rear = *tableMode("s5kjn1", 4080, 3072), &rearFull = *tableMode("s5kjn1", 8160, 6144);
+  const auto &front = *tableMode("ov32d40", 3264, 1836), &frontFull = *tableMode("ov32d40", 6528, 4896);
+  CHECK(exposureMax(rear, true) == 4266 && exposureMax(rearFull, true) == 6356);
+  CHECK(exposureMax(front, false) == 2808 && exposureMax(frontFull, false) == 2539);
+  const auto r = shutter50Hz(rear, true), f = shutter50Hz(front, false);
+  CHECK(r.lines(1) == 1287 && r.lines(2) == 2574 && r.lines(3) == 3860);
+  CHECK(f.lines(1) == 846 && f.lines(2) == 1692 && f.lines(3) == 2538);
+  CHECK(shutter50Hz(frontFull, false).lines(1) == 255);
+  for (const auto *mode : {&rear, &rearFull, &front, &frontFull}) {
+    const bool isRear = mode == &rear || mode == &rearFull;
+    const auto grid = shutter50Hz(*mode, isRear);
+    const auto &facts = isRear ? kRearExposure : kFrontExposure;
+    const unsigned max = exposureMax(*mode, isRear);
+    unsigned periods = 0;
+    const double pi = std::acos(-1.);
+    for (unsigned ideal = facts.eMin; ideal <= max; ++ideal) {
+      if (ideal == grid.lines(periods + 1)) ++periods;
+      const uint64_t ev = uint64_t(ideal) * facts.gMin;
+      uint32_t e, g;
+      aeLiveSplit(facts, max, &grid, ev, e, g);
+      CHECK(e == (periods ? grid.lines(periods) : ideal) && g >= facts.gMin && uint64_t(e) * g <= ev);
+      CHECK(ev - uint64_t(e) * g < e);
+      if (periods) {
+        const double cycles = double(e) * grid.pixelsPerLine / grid.pixelsPerPeriod;
+        CHECK(std::abs(std::sin(pi * cycles) / (pi * cycles)) < 0.001);
+      }
+    }
+    uint32_t e, g;
+    aeLiveSplit(facts, max, &grid, UINT64_MAX, e, g);
+    CHECK(e == grid.lines(periods) && e < max && g == facts.gMax);
+    aeLiveSplit(facts, max, nullptr, UINT64_MAX, e, g);
+    CHECK(e == max && g == facts.gMax);
+    aeLiveSplit(facts, max, &grid, 0, e, g);
+    CHECK(e == facts.eMin && g == facts.gMin);
+  }
+}
+
+static void testLiveHighlightMeter()
+{
+  AeStep st;
+  st.exposure = 1000;
+  st.gain = 100;
+  st.samples = 65536;
+  const uint64_t ev = uint64_t(st.exposure) * st.gain;
+  st.above = 160;
+  st.p99 = 943;
+  CHECK(aeLiveTarget(st, 160) == ev * 832 / 879);
+  st.above = 10;
+  st.satPermille = 10;
+  CHECK(aeLiveTarget(st, 160) == ev * 2 / 3);
+  st.satPermille = 251;
+  CHECK(aeLiveTarget(st, 160) == ev / 4);
+  st.satPermille = 0;
+  st.p99 = 911;
+  CHECK(aeLiveTarget(st, 160) == ev); // highlight hysteresis in a dark backlit scene
+  st.p99 = 847;
+  CHECK(aeLiveTarget(st, 160) == ev * 832 / 783);
+  st.p99 = 95;
+  CHECK(aeLiveTarget(st, 160) == ev * 4);
+  st.above = 140;
+  CHECK(aeLiveTarget(st, 160) == ev);
+  st.above = 220;
+  CHECK(aeLiveTarget(st, 160) == ev * 160 / 220);
+  st.samples = 0;
+  CHECK(aeLiveTarget(st, 160) == ev);
+
+  LiveAeMeter meter;
+  st.samples = 1000;
+  st.above = 280;
+  st.p99 = 850;
+  CHECK(aeLiveTarget(st, 160) < ev && !meter.add(st, 3));
+  st.above = 160;
+  st.p99 = 400;
+  CHECK(!meter.add(st, 3));
+  st.above = 40;
+  st.p99 = 200;
+  CHECK(aeLiveTarget(st, 160) > ev && meter.add(st, 3));
+  CHECK(meter.count == 0 && st.above == 160 && st.p99 == 850 && aeLiveTarget(st, 160) == ev);
+}
+
+// Reuse the powered board and DMA reservation across extreme scenes. Verify the
+// controls read back before stream-on, not just the final converged image.
+static void testExposureSwitchReset()
+{
+  L3Rig r;
+  StreamOptions opt;
+  opt.pattern = false;
+  for (Sensor sensor : {Sensor::front, Sensor::rear, Sensor::front, Sensor::rear}) {
+    const bool rear = sensor == Sensor::rear;
+    const auto &facts = rear ? kRearExposure : kFrontExposure;
+    r.b.sceneBlack = !rear;
+    r.b.scene[rear ? 0 : 1] = rear ? 1000000 : 1;
+    const auto result = r.run(sensor, opt);
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && r.b.liveAllocatedBytes == 0);
+    CHECK(result.readBack && result.readExposure == (rear ? 3840u : facts.eDefault));
+    CHECK(result.readGain == facts.gDefault && result.aeCount >= 2);
+    CHECK(result.ae[0].exposure == result.readExposure && result.ae[0].gain == facts.gDefault);
+    CHECK(result.aeVerdict == (rear ? AeVerdict::bright : AeVerdict::dark));
+    CHECK(result.exposure == (rear ? facts.eMin : 2808) && result.gain == (rear ? facts.gMin : facts.gMax));
+    CHECK(r.b.violations.empty() && r.b.smmuFaults == 0 && r.b.aupFifo.empty());
+  }
+  CHECK(r.b.allocs == 4 && r.b.frees == 4 && r.b.liveAllocatedBytes == 0);
+}
+
+// A live stream must keep metering after converged/dark verdicts. Step the scene
+// only after a verdict is observed; the board applies controls one frame late.
+static void testLiveExposureSteps()
+{
+  for (Sensor sensor : {Sensor::front, Sensor::rear}) {
+    L3Rig r;
+    r.b.framePadded = true;
+    const unsigned si = sensor == Sensor::rear ? 0 : 1;
+    r.b.scene[si] = 20;
+    unsigned phase = 0, phaseFrames = 0, lastAe = 0;
+    r.ops.liveLimit = 70;  // A failed transition remains bounded in the model.
+    r.ops.liveHook = [&](const StreamResult &result) {
+      const auto &facts = sensor == Sensor::rear ? kRearExposure : kFrontExposure;
+      CHECK(result.exposure >= facts.eMin && result.exposure <= (si ? 2808u : 4266u));
+      CHECK(result.gain >= facts.gMin && result.gain <= facts.gMax);
+      const auto &mode = *tableMode(si ? "ov32d40" : "s5kjn1", result.width, result.height);
+      const auto grid = shutter50Hz(mode, !si);
+      CHECK(result.exposure == grid.atMost(result.exposure));
+      // Publication precedes AE sampling. Observe only a new verdict, after the
+      // new scene has reached at least two actual completed frames.
+      if (result.aeCount == lastAe) return;
+      lastAe = result.aeCount;
+      if (result.bufDone < phaseFrames + 2) return;
+      const auto wanted = phase == 1 ? AeVerdict::dark : AeVerdict::converged;
+      if (result.aeVerdict != wanted) return;
+      phaseFrames = result.bufDone;
+      if (++phase == 1) r.b.sceneBlack = true;
+      else if (phase == 2) {
+        r.b.sceneBlack = false;
+        r.b.scene[si] = 400;  // Dark maximum EV to a saturated bright scene.
+      } else r.ops.liveLimit = r.ops.liveFrames;
+    };
+    StreamOptions opt;
+    opt.live = true;
+    opt.pattern = false;
+    const auto result = r.run(sensor, opt);
+    CHECK(phase == 3 && result.aeCount >= 4 && result.aeVerdict == AeVerdict::converged);
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && r.b.violations.empty());
+    CHECK(r.b.smmuFaults == 0 && r.b.aupFifo.empty());
+  }
+
+  L3Rig r;
+  r.b.scene[1] = 100;
+  r.ops.liveLimit = 18;
+  StreamOptions opt;
+  opt.live = true;
+  opt.ae50Hz = opt.pattern = false;
+  const auto res = r.run(Sensor::front, opt);
+  const auto grid = shutter50Hz(*tableMode("ov32d40", res.width, res.height), false);
+  CHECK(res.ok && res.cleanOff && res.readExposure == kFrontExposure.eDefault);
+  CHECK(res.aeVerdict == AeVerdict::converged && res.exposure > grid.lines(1) && res.exposure != grid.atMost(res.exposure));
+}
+
+static void testFocusSweep()
+{
+  struct Bus {
+    std::vector<unsigned> moves;
+    CciResult focusWrite(const uint8_t *data, unsigned count, uint64_t)
+    {
+      if (count == 3) {
+        CHECK(data[0] == 0x03 && data[1] <= 3);
+        moves.push_back(unsigned(data[1]) * 256 + data[2]);
+      }
+      return CciResult::pending;
+    }
+    CciResult focusPoll(uint64_t) { return CciResult::ok; }
+    bool focusReadPosition(uint32_t &) { return false; }
+  } bus;
+  Gt9764 focus;
+  focus.begin(true);
+  uint64_t now = 0;
+  auto tick = [&]() {
+    focus.service(bus, now, unsigned(now / 33000));
+    now += 100;
+  };
+  for (unsigned i = 0; i < 100; ++i) tick();
+  CHECK(focus.canRequest() && focus.state == kPianoCameraFocusReady && focus.position == 0);
+  focus.request(kPianoCameraFocusScan + 1);
+  CHECK(focus.state == kPianoCameraFocusReady && bus.moves == std::vector<unsigned>{0});
+  focus.request(kPianoCameraFocusScan);
+  unsigned samples = 0;
+  const uint64_t finish = now + 2500000;
+  while (focus.state != kPianoCameraFocusReady && now < finish) {
+    tick();
+    if (focus.needsScore(now, unsigned(now / 33000))) {
+      const unsigned p = focus.position;
+      focus.score(1024 - (p > 480 ? p - 480 : 480 - p));
+      ++samples;
+    }
+  }
+  CHECK(focus.state == kPianoCameraFocusReady && focus.position == 480 && samples == 18);
+  const std::vector<unsigned> coarse = {0, 128, 256, 384, 512, 640, 768, 896, 1023};
+  CHECK(bus.moves.size() == samples + 1 && std::equal(coarse.begin(), coarse.end(), bus.moves.begin()));
+  focus.request(kPianoCameraFocusScan);
+  tick(); // coarse move submitted
+  CHECK(!focus.canRequest() && !focus.needsScore(now, unsigned(now / 33000)));
+  tick();
+  CHECK(focus.canRequest() && !focus.needsScore(now, unsigned(now / 33000)));
+  focus.request(1023); // manual control preempts the sweep at the next safe boundary
+  while (focus.state != kPianoCameraFocusReady && now < finish + 500000) tick();
+  CHECK(focus.position == 1023 && focus.state == kPianoCameraFocusReady);
+  CHECK(focusGradient(400, 400) == 0 && focusGradient(64, 300) == 0 && focusGradient(1023, 300) == 0);
+  CHECK(focusGradient(300, 400) == 96 * 96 && focusGradient(400, 300) == 96 * 96);
+}
+
+static void testLiveFocus()
+{
+  L3Rig r;
+  StreamOptions opt;
+  opt.live = opt.rearFocus = true;
+  opt.pattern = false;
+  r.ops.focusRequest = 1023;
+  r.ops.liveLimit = 14;
+  const auto res = r.run(Sensor::rear, opt);
+  CHECK(res.ok && res.cleanOff && res.bufferFreed && res.aeCount >= 3 && r.b.violations.empty());
+  CHECK(r.b.focusWrites.size() == 5 + 1 + 64);
+  const std::vector<std::vector<uint8_t>> init = {{0x02, 0}, {0x02, 2}, {0x06, 0x40}, {0x07, 0x73}, {0x03, 0, 0}, {0x03, 3, 255}};
+  CHECK(r.b.focusWrites.size() >= init.size() && std::equal(init.begin(), init.end(), r.b.focusWrites.begin()));
+  for (unsigned i = 2; i < init.size() && i < r.b.focusWriteAt.size(); ++i)
+    CHECK(r.b.focusWriteAt[i] - r.b.focusWriteAt[i - 1] >= 100);
+  unsigned last = 1023;
+  for (unsigned i = init.size(); i < r.b.focusWrites.size(); ++i) {
+    const auto &write = r.b.focusWrites[i];
+    CHECK(write.size() == 3 && write[0] == 0x03);
+    const unsigned code = unsigned(write[1]) * 256 + write[2];
+    CHECK(code < last && last - code <= 16);
+    if (i > init.size()) CHECK(r.b.focusWriteAt[i] - r.b.focusWriteAt[i - 1] >= 7000);
+    last = code;
+  }
+  CHECK(last == 0);
+  const size_t n = r.b.vrmLog.size();
+  CHECK(n >= 3 && r.b.vrmLog[n - 3] == "ldob6 4=0" && r.b.vrmLog[n - 2] == "ldob7 4=0");
+  CHECK(std::find(r.ops.focusStates.begin(), r.ops.focusStates.end(), std::make_pair(uint32_t(kPianoCameraFocusReady), 1023u)) !=
+        r.ops.focusStates.end());
+}
+
+static void testFocusFailSoft()
+{
+  StreamOptions opt;
+  opt.live = opt.rearFocus = true;
+  opt.pattern = false;
+  for (auto fault : {Board::FocusFault::nack, Board::FocusFault::timeout, Board::FocusFault::noReset, Board::FocusFault::moveTimeout}) {
+    L3Rig r;
+    r.b.focusFault = fault;
+    r.ops.focusRequest = 700;
+    r.ops.liveLimit = 13;
+    const auto res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && r.ops.liveFrames == 13 && !r.b.smmuFaults && r.b.violations.empty());
+    const bool wedged = fault == Board::FocusFault::noReset, moved = fault == Board::FocusFault::moveTimeout;
+    CHECK(r.b.focusTraffic == (moved ? 7u + 44u : 1u));
+    CHECK(r.b.focusRecoveries == 1 && (r.b.sensorAfterFocusFault != 0) == !wedged);
+    CHECK((res.aeCount > 1) == !wedged);
+    const auto unknown = std::make_pair(uint32_t(kPianoCameraFocusFailed), uint32_t(kPianoCameraFocusUnknown));
+    CHECK(std::find(r.ops.focusStates.begin(), r.ops.focusStates.end(), unknown) != r.ops.focusStates.end());
+    CHECK(r.b.focusReads == unsigned(moved) && r.b.focusDac == 0);
+    if (moved) {
+      unsigned last = 700;
+      for (size_t i = 5; i < r.b.focusWrites.size(); ++i) {
+        const auto &write = r.b.focusWrites[i];
+        const unsigned code = unsigned(write[1]) * 256 + write[2];
+        CHECK(code < last && last - code <= 16);
+        last = code;
+      }
+      CHECK(last == 0);
+    }
+    if (wedged) {
+      // Reuse the powered board model after cancellation, as on sensor
+      // switch and resume. The next rear start performs its normal full reset.
+      r.b.focusFault = Board::FocusFault::none;
+      r.ops.liveHook = {};
+      r.ops.liveLimit = 2;
+      for (Sensor sensor : {Sensor::front, Sensor::rear}) {
+        r.ops.liveFrames = 0;
+        r.ops.liveSequence = r.ops.liveSOF = 0;
+        const auto restart = r.run(sensor, opt);
+        CHECK(restart.ok && restart.cleanOff && r.ops.liveFrames == 2 && r.b.violations.empty());
+      }
+    }
+  }
+}
+
+static void testFocusGuards()
+{
+  enum Case { off, front, gpio, externalVio, blind, vioVoteFailure, vioEnableTimeout, vioDisableFailure, cancelBeforeFrame };
+  for (auto test : {off, front, gpio, externalVio, blind, vioVoteFailure, vioEnableTimeout, vioDisableFailure, cancelBeforeFrame}) {
+    L3Rig r;
+    StreamOptions opt;
+    opt.live = true;
+    opt.rearFocus = test != off;
+    opt.pattern = false;
+    PowerOptions power;
+    power.rearCci = test != gpio;
+    power.blind = test == blind;
+    if (test == externalVio) {
+      r.b.ldo[kRailRearVddio].en = 0x80;
+      r.b.ldo[kRailRearVddio].mv = 1800;
+    }
+    if (test == vioVoteFailure) r.b.vrmFail = kRailRearVddio;
+    if (test == vioEnableTimeout) r.b.vrmEnableTimeout = kRailRearVddio;
+    if (test == vioDisableFailure) r.b.vrmDisableFailure = kRailRearVddio;
+    if (test == cancelBeforeFrame) r.ops.cancelStep = kStepL3Stream;
+    r.ops.liveLimit = 3;
+    const auto res = r.run(test == front ? Sensor::front : Sensor::rear, opt, power);
+    if (test == vioDisableFailure) {
+      CHECK(!res.ok && !res.cleanOff && r.b.ldo[kRailRearVddio].en && r.b.ldo[kRailRearAfvdd].en);
+      continue;
+    }
+    CHECK(r.b.focusTraffic == 0 && r.b.violations.empty());
+    const bool startFailure = test == vioVoteFailure || test == vioEnableTimeout;
+    CHECK(res.cleanOff && res.ok == !startFailure);
+    CHECK(r.b.ldo[kRailRearVddio].en == (test == externalVio ? 0x80 : 0) && !r.b.ldo[kRailRearAfvdd].en);
+    if (test == vioEnableTimeout) {
+      const size_t n = r.b.vrmLog.size();
+      CHECK(n >= 3 && r.b.vrmLog[n - 3] == "ldob6 4=0" && r.b.vrmLog[n - 2] == "ldob7 4=0");
+    }
+    if (test == off || test == blind)
+      CHECK(r.b.at[Board::tRearVddio] <= r.b.at[Board::tRearAfvdd]);
+    if (test == gpio || test == externalVio || test == blind)
+      CHECK(!r.ops.focusStates.empty() && r.ops.focusStates.back().first == kPianoCameraFocusUnavailable);
+  }
+}
+
 // Level 5's pieces off the tablet: the stream's last frame handed to ops.frameReady (the kernel copies it into memory type 0), and
 // the first software ISP (CameraIsp.h) on it and on a synthetic frame: the Bayer orders, grey world, the digital gain, the sizes.
 static void testIsp()
@@ -2589,6 +3509,39 @@ static void testReservedLiveDma()
   CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0 && unsafe.b.liveAllocatedBytes > 0);
 }
 
+static void testLiveReleaseTimeout()
+{
+  L3Rig r;
+  r.ops.liveLimit = 2;
+  r.ops.stepHook = [&](int step) {
+    if (step != kStepL3Down) return;
+    CHECK(r.ops.liveFrames == 2 && r.b.aupFifo.empty() && !r.b.wmEnabled());
+    CHECK(r.b.mm1On && r.b.cameraNocUp() && r.b.windowLive());
+    r.b.r[kSmmu + iova::kTlbGStatus] = 1;
+  };
+  StreamOptions opt;
+  opt.live = true;
+  opt.pattern = opt.ae = false;
+  const auto result = r.run(Sensor::rear, opt);
+  CHECK(!result.ok && result.wmStopped && !result.cleanOff && !result.bufferFreed);
+  CHECK(result.release.error && std::strcmp(result.release.error, "TLB sync timeout") == 0);
+  const long reset = r.b.lastEvent("csid reset"), sync = r.b.lastEvent("smmu sync");
+  CHECK(reset >= 0 && reset < sync && sync < r.b.lastEvent("camnoc off"));
+  CHECK(r.b.v(kSmmu + iova::s2crOffset(r.plan.slot)) == kS2crFault);
+  CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.liveAllocatedBytes > 0 && r.b.violations.empty());
+
+  // Context TLB sync timeout during releaseRoute() must also quarantine DMA/table pages.
+  L3Rig ctx;
+  ctx.ops.liveLimit = 2;
+  ctx.ops.stepHook = [&](int step) {
+    if (step == kStepL3Down) ctx.b.cbTlbSyncStuck = true;
+  };
+  const auto ctxRes = ctx.run(Sensor::front, opt);
+  CHECK(!ctxRes.ok && ctxRes.wmStopped && !ctxRes.cleanOff && !ctxRes.bufferFreed);
+  CHECK(ctxRes.release.error && std::strcmp(ctxRes.release.error, "context TLB sync timeout") == 0);
+  CHECK(ctx.b.allocs == 1 && ctx.b.frees == 0 && ctx.b.liveAllocatedBytes > 0 && ctx.b.violations.empty());
+}
+
 // Exercise the ownership boundary through the real Stream, including the
 // cancellation interleaving omitted by the original frame-count-only model.
 // Fault injections test containment, not a claim about avf5's physical cause.
@@ -2608,7 +3561,7 @@ static void testLiveDmaFence()
   for (bool stuck : {false, true}) {
     L3Rig r;
     r.b.wmStopStuck = stuck;
-    // The 100 us live poll checks SMMU fault only; the guard is scanned at BUF_DONE before the CPU takes the frame.
+    r.b.sensorMute = true;   // no BUF_DONE: damage must still be detected
     bool injected = false;
     r.ops.invalidateHook = [&](const void *p, uint64_t) {
       if (!injected) {
@@ -2618,7 +3571,7 @@ static void testLiveDmaFence()
     };
     const auto result = r.run(Sensor::front, opt);
     CHECK(injected && result.failure == StreamFailure::guard && !result.ok && !result.cleanOff);
-    CHECK(!result.bufferFreed && result.bufDone == 1 && r.ops.liveFrames == 0 && result.stats.guardFirstBad == 0);
+    CHECK(!result.bufferFreed && result.bufDone == 0 && result.stats.guardFirstBad == 0);
     CHECK(result.wmStopped == !stuck && r.b.frees == 0 && r.b.liveAllocatedBytes > 0);
     CHECK(r.b.v(kSmmu + iova::s2crOffset(r.plan.slot)) == kS2crFault);
     CHECK(r.b.titan() && r.b.mm1On && r.b.cameraNocUp() && r.b.violations.empty());
@@ -2659,8 +3612,8 @@ static void testLiveDmaFence()
   {
     L3Rig r;
     bool injected = false;
-    r.ops.stepHook = [&](int step) {
-      if (step != kStepL3Stream || injected) return;
+    r.ops.invalidateHook = [&](const void *, uint64_t) {
+      if (injected) return;
       injected = true;
       const unsigned pages = 1u << (((r.b.v(kSmmu + iova::kIdr1) >> 28) & 7u) + 1);
       for (unsigned i = 0; i < 128; ++i)
@@ -2672,7 +3625,7 @@ static void testLiveDmaFence()
         }
     };
     const auto result = r.run(Sensor::front, opt);
-    CHECK(injected && result.failure == StreamFailure::smmu && result.fault.fsr == 2);
+    CHECK(result.failure == StreamFailure::smmu && result.fault.fsr == 2);
     CHECK(result.fault.farLo == kIovaWindowBase + (8u << 20) && !result.bufferFreed && r.b.frees == 0);
     CHECK(result.fault.fsynr0 == 0x10);
     CHECK(r.ops.logIndex("dma fault sensor=2 fsr=00000002 far=0000000020800000 fsynr=00000010") >= 0);
@@ -2836,6 +3789,631 @@ static void testStartUnwind()
 // The plan (CameraPlan.h): the names parse to their images' arguments; on one board (c1's tablet) c3rp, c2fx, c3r, c3rs and c3f run
 // one after another, each from what the one before left (the SMMU words the release keeps, PLL0's configuration), each with its
 // power-down complete, the board as found after the last.
+// ------------------------------------------------------------------------------------------------ the pixel path
+static StreamOptions pixOptions()
+{
+  StreamOptions opt;
+  opt.live = true;
+  opt.pattern = false;
+  opt.pix = true;
+  return opt;
+}
+
+// Inject at GCC acquisition, after the last unlocked observation. Test both the predicate and its store under the lock.
+// The hardware may keep CLK_OFF set on HW_CTL branches. Only the enable is a request we can verify here.
+static void testHfAxi()
+{
+  enum Case { normal, denied, denyOff, alreadyOn, peerOn, peerOff, hwCtl, lostOn, lostOff, unlockOn, unlockOff };
+  constexpr uint64_t gate = kGcc + kGccCameraHfAxi;
+  for (Sensor which : {Sensor::rear, Sensor::front}) {
+    for (Case c : {normal, denied, denyOff, alreadyOn, peerOn, peerOff, hwCtl, lostOn, lostOff, unlockOn, unlockOff}) {
+      L3Rig r;
+      if (c == alreadyOn || c == peerOff) r.b.r[gate] |= kCbcrEnable;
+      bool entered = false, down = false, held = false, injected = false;
+      unsigned stores = 0, refused = 0, entryLocks = 0;
+      r.ops.stepHook = [&](int n) {
+        if (n == kStepL3Axi) entered = true;
+        if (n == kStepL3Down) down = true;
+      };
+      r.ops.gccHook = [&](bool take) {
+        CHECK(take != held);
+        if (take && entered && !down) ++entryLocks;
+        if (entered && !injected) {
+          if (take && !down && c == peerOff) {
+            r.b.r[gate] &= ~kCbcrEnable;
+            injected = true;
+          }
+          if (take && ((c == denied && !down) || (c == denyOff && down))) {
+            injected = true;
+            ++refused;
+            return false;
+          }
+          if (take && !down && (c == peerOn || c == hwCtl)) {
+            r.b.r[gate] |= c == peerOn ? kCbcrEnable : kCbcrHwCtl;
+            injected = true;
+          }
+          if (!take && ((c == unlockOn && !down) || (c == unlockOff && down))) {
+            injected = true;
+            held = false;
+            return false;
+          }
+        }
+        held = take;
+        return true;
+      };
+      r.ops.axiStore = [&](uint32_t value) {
+        CHECK(entered && held && branchEnabled(value) != down);
+        if (c == hwCtl) CHECK(value & kCbcrHwCtl);
+        ++stores;
+        if ((c == lostOn && !down) || (c == lostOff && down)) {
+          injected = true;
+          return false;
+        }
+        return true;
+      };
+      StreamOptions opt;
+      const bool reject = c == denied || c == lostOn || c == unlockOn;
+      opt.stopAt = reject ? kStepL3Memory : kStepL3Axi;
+      const auto res = r.run(which, opt);
+      CHECK(entered && entryLocks == 1 && down && !held && r.ops.gccLocks == r.ops.gccUnlocks + refused);
+      CHECK(injected == (c != normal && c != alreadyOn));
+      CHECK(!res.ok && res.failedStep == -kStepL3Axi);
+      CHECK(res.failure == (reject ? StreamFailure::refused : StreamFailure::stopped));
+      CHECK(!r.b.allocs && !r.b.smmuStores && !r.b.framesWritten && r.b.violations.empty());
+      CHECK(!r.b.mm1On && !r.b.mxcVoted && res.sensor.cleanOff);
+      CHECK(res.cleanOff == (c != denyOff && c != lostOff && c != unlockOn && c != unlockOff));
+      const bool borrowed = c == alreadyOn || c == peerOn;
+      CHECK(branchEnabled(r.b.v(gate)) == (borrowed || c == denyOff || c == lostOff));
+      CHECK(stores == (borrowed || c == denied ? 0u : (c == denyOff || c == lostOn ? 1u : 2u)));
+      if (c == hwCtl) CHECK(r.b.v(gate) & kCbcrHwCtl);
+    }
+
+    for (bool pix : {false, true}) {
+      L3Rig r;
+      r.ops.liveLimit = 2;
+      StreamOptions opt = pixOptions();
+      opt.pix = pix;
+      r.ops.stepHook = [&](int step) {
+        if (step == kStepL3Down) r.b.events.push_back("release begin");
+      };
+      const auto res = r.run(which, opt);
+      CHECK(res.ok && res.cleanOff && res.pix == pix && r.ops.liveFrames == 2 && r.b.violations.empty());
+      // Apply issues a sync too. Only the one inside down() counts as a release.
+      const long down = r.b.lastEvent("release begin"), sync = r.b.lastEvent("smmu sync"), hf = r.b.lastEvent("hf axi off");
+      CHECK(down >= 0 && down < sync && sync < hf && hf < r.b.lastEvent("mm1 off"));
+    }
+  }
+}
+
+// The Spectra pixel path end to end on the model: clocks and power in the reference's order, the plan's words, five slots rotated
+// with the next one armed before the completed one is read, every sensor frame published (30 a second), exposure and white
+// balance metered on the output, everything off and returned at the end.
+static void testPixStream()
+{
+  for (const Sensor which : {Sensor::rear, Sensor::front}) {
+    const bool rear = which == Sensor::rear;
+    const unsigned si = rear ? 0 : 1;
+    L3Rig r;
+    r.b.scene[si] = rear ? 20 : 3;
+    r.b.pixTint[0] = 1536;   // a warm scene: red 1.5x, blue 0.7x of green before white balance
+    r.b.pixTint[1] = 717;
+    r.ops.liveLimit = 150;
+    unsigned checked = 0;
+    r.ops.pixHook = [&](const uint8_t *frame, const pix::Geometry &g, const StreamResult &) {
+      CHECK(g.outW == 1920 && g.outH == 1080 && g.stride == 1920 && g.frameBytes == 3110400);
+      // The whole frame is the model's last one: first and last luma, first and last chroma pair.
+      CHECK(frame[0] == r.b.pixLast[0] && frame[g.yBytes - 1] == r.b.pixLast[0]);
+      CHECK(frame[g.yBytes] == r.b.pixLast[1] && frame[g.yBytes + 1] == r.b.pixLast[2] && frame[g.frameBytes - 1] == r.b.pixLast[2]);
+      ++checked;
+    };
+    const uint64_t before = r.b.now;
+    const auto snapshot = l3Snapshot(r.b);
+    const StreamResult res = r.run(which, pixOptions());
+    for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
+    CHECK(res.ok && res.pix && res.cleanOff && res.bufferFreed && r.b.liveAllocatedBytes == 0 && res.refusedStores == 0);
+    CHECK(r.b.violations.empty() && r.b.smmuFaults == 0);
+    CHECK(res.csidFullVersion == 0x90800000u && res.tfeFullVersion == 0x90800001u && res.pixSlots == 5);
+    // Every sensor frame: none dropped for want of a target, none re-armed over, none missing between publications.
+    CHECK(r.ops.pixFrames == 150 && checked == 150 && r.ops.pixMissing == 0 && r.ops.liveSkips == 0);
+    CHECK(r.b.pixFramesDropped == 0 && r.b.pixRearmed == 0 && res.pixNoSlot == 0 && res.pixUnarmed == 0);
+    CHECK(res.sof >= 150 && res.bufDone >= 150 && res.bufDone <= 151);
+    // 150 frames in 5 s of stream (plus the power sequences): 30 a second, not 15.
+    CHECK(res.streamUs >= 148 * 33333ull && res.streamUs <= 152 * 33333ull && r.b.now > before);
+    if (res.streamUs > 152 * 33333ull || res.streamUs < 148 * 33333ull) std::printf("  pix stream %llu us for %u frames\n", (unsigned long long)res.streamUs, res.bufDone);
+    // The slots rotate: each frame lands in the slot after the previous one's, all five in use.
+    CHECK(r.b.pixTargets.size() >= 150);
+    const uint32_t slot = pix::frameSlotBytes(pix::Geometry{0, 0, 0, 0, 0, 0, 1920, 1080, 1920, 2073600, 1036800, 3110400}) >> 8;
+    for (size_t i = 1; i < r.b.pixTargets.size(); ++i) {
+      const uint32_t a = (r.b.pixTargets[i - 1] - r.b.pixTargets[0] % slot) / slot, b = (r.b.pixTargets[i] - r.b.pixTargets[0] % slot) / slot;
+      CHECK(b % 5 == (a + 1) % 5);
+    }
+    CHECK(r.b.pixTargets[0] == kIovaWindowBase >> 8);
+    // Exposure settles near the target on the linear scale, white balance near the inverse of the tint.
+    CHECK(res.aeCount >= 10 && res.aeVerdict != AeVerdict::failed && res.pixUpdates >= 2);
+    CHECK(res.pixRed > 1024 * 1024 / 1536 * 90 / 100 && res.pixRed < 1024 * 1024 / 1536 * 112 / 100);
+    CHECK(res.pixBlue > 1024 * 1024 / 717 * 90 / 100 && res.pixBlue < 1024 * 1024 / 717 * 112 / 100);
+    pix::Linear lin;
+    pix::linearTable(pix::kDefaultContrast, lin);
+    const unsigned luma = lin.of[r.b.pixLast[0]] * 959u / 1023u;
+    CHECK(luma >= 110 && luma <= 215);
+    if (!(luma >= 110 && luma <= 215)) std::printf("  pix luma %u (Y %u) e=%u g=%u dgain=%u\n", luma, r.b.pixLast[0], res.exposure, res.gain, res.pixDigital);
+    // The teardown: write masters, IPP, sensor, PHY, CSID reset; the TFE's domain collapsed after its clocks; CAMCC as found
+    // (the TFE's PLL keeps its configuration words in standby, as PLL0 does).
+    CHECK(r.b.lastEvent("pix wm off") >= 0 && r.b.lastEvent("pix wm off") < r.b.lastEvent("ipp stop"));
+    CHECK(r.b.lastEvent("ipp stop") < r.b.lastEvent("phy off") && r.b.lastEvent("phy off") < r.b.lastEvent("pix csid reset"));
+    CHECK(r.b.lastEvent("pix csid reset") < r.b.lastEvent("tfe gdsc off") && r.b.lastEvent("tfe gdsc off") < r.b.lastEvent("titan off"));
+    auto after = withoutKept(l3Snapshot(r.b), res, r.plan, r.b);
+    auto was = withoutKept(snapshot, res, r.plan, r.b);
+    for (const pix::TfeFacts &t : pix::kTfe)
+      for (uint32_t o = 0; o <= 0x30; o += 4) {
+        after.erase(kCamCc + t.pll + o);
+        was.erase(kCamCc + t.pll + o);
+      }
+    CHECK(same(was, after));
+    CHECK(!r.b.pixPllRunning(si) && !r.b.pixGdscOn(si) && !r.b.pixWmEnabled());
+    CHECK(r.ops.logIndex("abi2 live") >= 0 && r.ops.logIndex("pix frame sensor=") >= 0 && r.ops.logIndex("checkpoint step=330") >= 0);
+    // The rear streams both flips (its mount) with the Bayer order that goes with them; the front has no flip.
+    if (rear) CHECK(r.b.rearSlave.reg[0x0101] == 3);
+  }
+}
+
+// Continuous autofocus on the pixel path (piano-camera-af): the actuator's init and rails as on the RAW path, the first search
+// after exposure has settled, a lock at the lens model's in-focus code, exposure held during the search, no lens write while the
+// scene is static, a new search when the scene's distance changes, the lens parked in steps at the end. Off: no actuator traffic.
+static void testPixAf()
+{
+  StreamOptions opt = pixOptions();
+  opt.af = opt.awbNeutral = opt.frontPortrait = true;
+  {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.ops.liveLimit = 420;
+    unsigned frames = 0, lockFrame = 0, writesAtLock = 0, writesBeforeChange = 0, relockFrame = 0;
+    uint32_t eAtSearch = 0, gAtSearch = 0;
+    bool exposureMoved = false;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &res) {
+      ++frames;
+      // (the frame is published before the search sees it: the lock's own frame still shows the search's exposure)
+      const bool locked = r.ops.logIndex("af lock sensor=1 scan=1 ") >= 0;
+      const bool searching = r.ops.logIndex("af sample sensor=1 scan=1 n=1 ") >= 0 && !locked;
+      if (searching && !eAtSearch) {
+        eAtSearch = res.exposure;
+        gAtSearch = res.gain;
+      }
+      if (searching && (res.exposure != eAtSearch || res.gain != gAtSearch)) {
+        if (!exposureMoved) std::printf("  af: exposure moved in the search at frame %u: e %u -> %u g %u -> %u\n", frames, eAtSearch, res.exposure, gAtSearch, res.gain);
+        exposureMoved = true;
+      }
+      if (!lockFrame && locked) {
+        lockFrame = frames;
+        writesAtLock = unsigned(r.b.focusWrites.size());
+      }
+      if (frames == 250) {
+        writesBeforeChange = unsigned(r.b.focusWrites.size());
+        r.b.pixLensPeak = 800;   // the scene is now in focus at another code
+      }
+      if (!relockFrame && r.ops.logIndex("af lock sensor=1 scan=2 ") >= 0) relockFrame = frames;
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
+    CHECK(res.ok && res.pix && res.cleanOff && res.bufferFreed && r.b.violations.empty() && r.b.smmuFaults == 0);
+    CHECK(r.ops.pixFrames == 420 && res.pixNoSlot == 0 && res.pixUnarmed == 0 && r.b.pixFramesDropped == 0);
+    // The first search: not before frame 15, locked within 2.2 s of its start, within a quarter step of the model's peak.
+    CHECK(lockFrame >= 15 + 10 && lockFrame <= 15 + 12 + 66);
+    CHECK(r.ops.logIndex("af: continuous autofocus on sensor=1") >= 0 && r.ops.logIndex("af stopped sensor=1 state=locked scans=2 locks=2 relocks=1") >= 0);
+    CHECK(r.ops.logIndex("af change sensor=1 n=1 ") >= 0 && r.ops.logIndex("af relock sensor=1 scan=2 kind=full reason=sharpness") >= 0);
+    CHECK(r.ops.afReports > 300 && r.ops.afLast.state == af::Continuous::locked && r.ops.afLast.scans == 2 && r.ops.afLast.fulls == 2);
+    CHECK(r.ops.afLast.lockPos == int(res.afDac) && r.ops.afLastDac == res.afDac && r.ops.afLast.caf == 1);
+    CHECK(!exposureMoved && eAtSearch != 0);
+    // Static between the lock and the change: not one actuator write.
+    CHECK(writesAtLock > 5 && writesBeforeChange == writesAtLock);
+    // The change at frame 250: the change seen, the new scene steady for half a second, then the second search and its lock at
+    // the new peak.
+    CHECK(relockFrame > 250 + af::Continuous::kEnter + af::Continuous::kStable && relockFrame <= 250 + 20 + 80);
+    if (!(relockFrame > 250 + 21 && relockFrame <= 350)) std::printf("  af: relock frame %u\n", relockFrame);
+    CHECK(res.afScans == 2 && res.afLocks == 2 && res.afRelocks == 1 && res.afDac >= 800 - 20 && res.afDac <= 800 + 20);
+    if (!(res.afDac >= 780 && res.afDac <= 820)) std::printf("  af: lock dac %u sharp %u lock frame %u relock frame %u\n", res.afDac, res.afSharp, lockFrame, relockFrame);
+    // The actuator's own sequence: the four init bytes, the first DAC 0, then moves; at the end parked to 0 in steps of at most 16.
+    const std::vector<std::vector<uint8_t>> init = {{0x02, 0}, {0x02, 2}, {0x06, 0x40}, {0x07, 0x73}, {0x03, 0, 0}};
+    CHECK(r.b.focusWrites.size() > init.size() && std::equal(init.begin(), init.end(), r.b.focusWrites.begin()));
+    CHECK(r.b.focusDac == 0);
+    unsigned last = 0, parkFrom = 0;
+    for (size_t i = r.b.focusWrites.size(); i-- > init.size();) {   // the tail that only descends is the park
+      const unsigned code = unsigned(r.b.focusWrites[i][1]) * 256 + r.b.focusWrites[i][2];
+      if (code < last) break;
+      CHECK(code - last <= 16);
+      last = code;
+      parkFrom = code;
+    }
+    CHECK(parkFrom >= 780 && parkFrom <= 820);
+    // White balance and exposure still work around the searches.
+    CHECK(res.aeCount >= 10 && res.aeVerdict != AeVerdict::failed);
+    // The administrator's control on this path: a DAC code holds the lens (no search), `scan` hands it back.
+    L3Rig m;
+    m.b.scene[0] = 20;
+    m.b.pixLensPeak = 420;
+    m.ops.liveLimit = 260;
+    unsigned n = 0;
+    m.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      ++n;
+      if (n == 5) m.ops.focusRequest = 900;
+      if (n == 120) {
+        CHECK(m.b.focusDac == 900 && m.ops.logIndex("af sample") < 0);
+        m.ops.focusRequest = kPianoCameraFocusScan;
+      }
+    };
+    const StreamResult held = m.run(Sensor::rear, opt);
+    CHECK(held.ok && held.cleanOff && m.b.violations.empty() && held.afLocks == 1 && held.afDac >= 400 && held.afDac <= 440);
+    CHECK(m.ops.logIndex("af: held at the requested dac=900") >= 0 && m.ops.logIndex("af: a new search was requested") >= 0);
+  }
+  // The front camera has no actuator; af without the pixel path, and the pixel path without af: no actuator traffic at all.
+  {
+    L3Rig r;
+    r.b.scene[1] = 3;
+    r.ops.liveLimit = 90;
+    const StreamResult front = r.run(Sensor::front, opt);
+    CHECK(front.ok && front.cleanOff && r.b.focusTraffic == 0 && front.afScans == 0 && r.ops.logIndex("af:") < 0);
+    // The front's portrait metering on a uniform scene settles where the plain meter does.
+    pix::Linear lin;
+    pix::linearTable(pix::kDefaultContrast, lin);
+    const unsigned luma = lin.of[r.b.pixLast[0]] * 959u / 1023u;
+    CHECK(r.ops.logIndex("pix 3a sensor=2: portrait metering") >= 0 && front.aeCount >= 5 && front.aeVerdict != AeVerdict::failed && luma >= 110 && luma <= 215);
+    if (!(front.aeCount >= 5 && luma >= 110 && luma <= 215))
+      std::printf("  front portrait: log=%ld ae=%u verdict=%u luma=%u\n", r.ops.logIndex("pix 3a sensor=2: portrait metering"), front.aeCount, unsigned(front.aeVerdict), luma);
+    L3Rig off;
+    off.b.scene[0] = 20;
+    off.b.pixLensPeak = 420;
+    off.ops.liveLimit = 40;
+    const StreamResult plain = off.run(Sensor::rear, pixOptions());
+    CHECK(plain.ok && plain.cleanOff && off.b.focusTraffic == 0 && plain.afScans == 0 && off.ops.logIndex("af") < 0);
+    CHECK(off.ops.logIndex("pix 3a sensor=2: portrait metering") < 0);
+    L3Rig raw;
+    raw.ops.liveLimit = 6;
+    StreamOptions rawOpt;
+    rawOpt.live = rawOpt.af = true;
+    rawOpt.pattern = false;
+    const StreamResult rawRes = raw.run(Sensor::rear, rawOpt);
+    CHECK(rawRes.ok && !rawRes.pix && rawRes.cleanOff && raw.b.focusTraffic == 0);
+  }
+  // The actuator fails (no acknowledge; a move that times out): the picture continues, autofocus is off for the stream.
+  for (auto fault : {Board::FocusFault::nack, Board::FocusFault::moveTimeout}) {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.b.focusFault = fault;
+    r.ops.liveLimit = 90;
+    const StreamResult res = r.run(Sensor::rear, opt);
+    for (auto &v : r.b.violations) std::printf("  violation (af fault): %s\n", v.c_str());
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && r.ops.pixFrames == 90 && r.b.violations.empty() && r.b.smmuFaults == 0);
+    CHECK(res.afLocks == 0 && r.ops.logIndex("af: off for this stream") >= 0 && res.pixNoSlot == 0);
+  }
+}
+
+// Continuous focus on the pixel path (CameraAf.h's watch over a lock, through the stream): twice the light (exposure moves, the
+// picture is as sharp once it has settled) moves nothing; a small move of the subject is found by a short search; the live
+// switch (machdep.piano_camera_caf) off keeps the lens through a change, on again finds the subject; off from the start still
+// focuses once.
+static void testPixCaf()
+{
+  StreamOptions opt = pixOptions();
+  opt.af = opt.awbNeutral = opt.frontPortrait = true;
+  const auto writes = [](const L3Rig &r) { return unsigned(r.b.focusWrites.size()); };
+  const auto logged = [](const L3Rig &r, const char *text) {   // anywhere in a line (logIndex matches a line's start)
+    for (const std::string &line : r.ops.log)
+      if (line.find(text) != std::string::npos) return true;
+    return false;
+  };
+  // twice the light at frame 200
+  {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.ops.liveLimit = 420;
+    unsigned frames = 0, atLight = 0, atEnd = 0;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      ++frames;
+      if (frames == 200) {
+        atLight = writes(r);
+        r.b.scene[0] = 40;
+      }
+      if (frames == 419) atEnd = writes(r);
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && r.b.violations.empty() && res.afLocks == 1 && res.afScans == 1 && atLight > 5 && atEnd == atLight);
+    CHECK(res.aeWrites > 0 && res.afExposureHeld > 0 && res.afRecoveries == res.afChanges);
+    if (!(res.afScans == 1 && atEnd == atLight && res.afExposureHeld > 0))
+      std::printf("  caf light: scans=%u changes=%u recovered=%u held=%u writes %u -> %u\n", res.afScans, res.afChanges, res.afRecoveries,
+                  res.afExposureHeld, atLight, atEnd);
+  }
+  // the subject moves a little (420 -> 470) at frame 200: a short search
+  {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.ops.liveLimit = 420;
+    unsigned frames = 0, atMove = 0, atEnd = 0;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      ++frames;
+      if (frames == 200) {
+        atMove = writes(r);
+        r.b.pixLensPeak = 470;
+      }
+      if (frames == 419) atEnd = writes(r);
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && r.b.violations.empty() && res.afScans == 2 && res.afLocals == 1 && res.afFulls == 1);
+    CHECK(res.afEscalations == 0 && res.afRelocks == 1 && res.afDac >= 470 - 12 && res.afDac <= 470 + 12 && atEnd - atMove <= 8);
+    CHECK(r.ops.logIndex("af relock sensor=1 scan=2 kind=local") >= 0 && logged(r, "full=1 local=1 esc=0"));
+    if (!(res.afLocals == 1 && res.afDac >= 458 && res.afDac <= 482))
+      std::printf("  caf small move: scans=%u local=%u full=%u esc=%u dac=%u moves=%u\n", res.afScans, res.afLocals, res.afFulls,
+                  res.afEscalations, res.afDac, atEnd - atMove);
+  }
+  // the switch: off at frame 150, the subject moves at 200 (nothing happens), on again at 300 (found)
+  {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.ops.liveLimit = 420;
+    unsigned frames = 0, atOff = 0, atOn = 0;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      ++frames;
+      if (frames == 150) {
+        r.ops.caf = false;
+        atOff = writes(r);
+      }
+      if (frames == 200) r.b.pixLensPeak = 800;
+      if (frames == 300) {
+        atOn = writes(r);
+        r.ops.caf = true;
+      }
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && atOff > 5 && atOn == atOff && res.afScans == 2 && res.afDac >= 780 && res.afDac <= 820);
+    CHECK(r.ops.logIndex("af caf=0 sensor=1") >= 0 && r.ops.logIndex("af caf=1 sensor=1") >= 0 && logged(r, "reason=enabled"));
+    if (!(atOn == atOff && res.afScans == 2 && res.afDac >= 780 && res.afDac <= 820))
+      std::printf("  caf switch: scans=%u dac=%u writes off %u on %u\n", res.afScans, res.afDac, atOff, atOn);
+  }
+  // off from the start: one search, then the lens stays through a change
+  {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.ops.liveLimit = 300;
+    r.ops.caf = false;
+    unsigned frames = 0;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      if (++frames == 150) r.b.pixLensPeak = 800;
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && res.afScans == 1 && res.afLocks == 1 && res.afDac >= 400 && res.afDac <= 440 && res.afChanges == 0);
+    CHECK(logged(r, "caf=0 (machdep.piano_camera_caf") && r.ops.afLast.caf == 0);
+  }
+}
+
+// piano-camera-faststart (Stream::writeTables): the front's init and mode tables in sequential writes. On the model's sensor (its
+// register address advances within a write) the registers at stream-on are those of the single writes, with a fraction of the
+// transactions and of the bus time; the mode's longest run (0x3800-0x380f) read back from 0x3808; a sensor without the auto-increment,
+// or one that refuses a fourth value, is caught and gets the single writes; the rear's sequence is word for word the same.
+static void testFaststart()
+{
+  struct Run {
+    StreamResult res;
+    std::map<uint16_t, uint8_t> regs;   // the sensor's registers at stream-on
+    unsigned starts = 0, stores = 0, quiet = 0, slaveWrites = 0;
+    uint64_t tableModelUs = 0;
+    std::vector<std::string> log;
+  };
+  const auto go = [](Sensor which, bool fast, int injection) {
+    Run out;
+    L3Rig r;
+    Slave &sl = which == Sensor::rear ? r.b.rearSlave : r.b.frontSlave;
+    sl.noAutoIncrement = injection == 1;
+    sl.nackFourthValue = injection == 2;
+    r.ops.liveLimit = 3;
+    uint64_t at312 = 0;
+    r.ops.stepHook = [&](int n) {
+      if (n == kStepL3Sensor2) at312 = r.b.now;
+      if (n == kStepL3Stream) {
+        out.regs = sl.reg;
+        out.starts = sl.starts;
+        out.slaveWrites = sl.writes;
+        out.stores = r.b.stores;
+        out.quiet = r.b.quietStores;
+        out.tableModelUs = r.b.now - at312;
+      }
+    };
+    StreamOptions o = pixOptions();
+    o.faststart = fast;
+    out.res = r.run(which, o);
+    for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
+    CHECK(r.b.violations.empty() && out.res.ok && out.res.cleanOff && out.res.bufferFreed && r.ops.pixFrames == 3);
+    out.log = r.ops.log;
+    return out;
+  };
+  const auto has = [](const Run &run, const char *prefix) {
+    for (const std::string &l : run.log)
+      if (!l.compare(0, std::strlen(prefix), prefix)) return true;
+    return false;
+  };
+  const Run single = go(Sensor::front, false, 0), fast = go(Sensor::front, true, 0);
+  CHECK(!single.res.burst && single.res.tableRuns == 0 && !has(single, "faststart"));
+  CHECK(fast.res.burst && !fast.res.burstFallback && fast.res.burstVerified == 8 && has(fast, "faststart sensor=2 tables"));
+  CHECK(fast.regs == single.regs && fast.regs.size() > 800);
+  CHECK(fast.res.tableWrites == single.res.tableWrites && fast.slaveWrites == single.slaveWrites);
+  // 870 table writes in 204 transactions (the tables' runs of up to 16), the verify reads and the controls on top
+  CHECK(fast.res.tableRuns >= 150 && fast.res.tableRuns <= 260);
+  CHECK(fast.starts * 3 < single.starts);
+  CHECK(fast.quiet * 2 < single.quiet);
+  CHECK(fast.tableModelUs * 2 < single.tableModelUs);
+  std::printf("  faststart (model): front tables %llu -> %llu us of line time, %u -> %u transactions, %u -> %u line stores\n",
+              (unsigned long long)single.tableModelUs, (unsigned long long)fast.tableModelUs, single.starts, fast.starts, single.quiet,
+              fast.quiet);
+  // Injections: caught (the read-back, the refused second value), then the single writes: the same registers at stream-on.
+  // (The model's sensor without the auto-increment also mangles the driver's own three-byte exposure write: compared with its single
+  // writes, not with the real sensor's.)
+  const Run noInc = go(Sensor::front, true, 1), noIncSingle = go(Sensor::front, false, 1), nack = go(Sensor::front, true, 2);
+  CHECK(noInc.res.burstFallback && noInc.res.burstWhy && !std::strcmp(noInc.res.burstWhy, "a value did not read back"));
+  CHECK(noInc.res.burstReg == 0x3808 && noInc.res.burstWrote == 0x0c && has(noInc, "faststart sensor=2 FALLBACK"));
+  CHECK(noInc.regs == noIncSingle.regs && !noIncSingle.res.burst);
+  CHECK(nack.res.burstFallback && nack.res.burstWhy && !std::strcmp(nack.res.burstWhy, "a sequential write failed"));
+  CHECK(nack.regs == single.regs && nack.res.failedStep == 0);
+  // The rear (CCI0): faststart changes nothing.
+  const Run rearSingle = go(Sensor::rear, false, 0), rearFast = go(Sensor::rear, true, 0);
+  CHECK(!rearFast.res.burst && rearFast.res.tableRuns == 0 && rearFast.regs == rearSingle.regs);
+  CHECK(rearFast.stores == rearSingle.stores && rearFast.quiet == rearSingle.quiet && rearFast.log == rearSingle.log);
+}
+
+// pix asked for but not applicable (a bounded probe, the colour bars), or not asked for: the RAW path, word for word.
+static void testPixNotApplied()
+{
+  L3Rig r;
+  r.ops.liveLimit = 3;
+  StreamOptions opt = pixOptions();
+  opt.pix = false;
+  const StreamResult raw = r.run(Sensor::front, opt);
+  CHECK(raw.ok && !raw.pix && r.ops.pixFrames == 0 && r.ops.liveFrames == 3 && r.b.pixFramesWritten == 0 && r.b.violations.empty());
+  CHECK(r.b.lastEvent("tfe gdsc off") < 0 && raw.csidFullVersion == 0);
+  L3Rig probe;
+  opt.pix = true;
+  opt.liveDiagnostics = true;
+  opt.liveProbeFrames = 5;
+  const StreamResult bounded = probe.run(Sensor::front, opt);
+  CHECK(bounded.ok && !bounded.pix && bounded.bufDone == 5 && probe.b.pixFramesWritten == 0 && probe.b.violations.empty());
+  // The allowlist follows: the pixel path's words are writable only on a pixel-path stream, and only this sensor's blocks.
+  PowerOptions po;
+  po.camss = po.votes = true;
+  Session<TestOps> session(r.ops, po);
+  Stream<TestOps> off(r.ops, session, StreamOptions());
+  const uint64_t tfe0 = pix::kTfe[0].tfe, tfe1 = pix::kTfe[1].tfe, csid0 = pix::kTfe[0].csid, csid1 = pix::kTfe[1].csid;
+  CHECK(!off.writable(tfe0 + pix::wm(7)) && !off.writable(csid0 + pix::kCsidIppCfg0) && !off.writable(kCamCc + pix::kTfe[0].gdsc));
+  CHECK(!off.writable(kCamCc + pix::kTfe[0].pll) && !off.writable(kCamCc + pix::kTfe[0].rcg) && !off.writable(kCamCc + pix::kCsidRcg));
+  Stream<TestOps> on(r.ops, session, pixOptions());   // a stream not yet run is the rear's
+  CHECK(on.writable(tfe0 + pix::wm(7) + 4) && on.writable(tfe0 + pix::wm(8)) && on.writable(csid0 + pix::kCsidIppCfg0));
+  CHECK(on.writable(tfe0 + pix::kWbGainR) && on.writable(tfe0 + pix::kGlutDmiData) && on.writable(tfe0 + pix::kBusCgcOverride));
+  CHECK(on.writable(kCamCc + pix::kTfe[0].gdsc) && on.writable(kCamCc + pix::kTfe[0].pll + 0x10) && on.writable(kCamCc + pix::kTfe[0].rcg + 4));
+  CHECK(on.writable(kCamCc + pix::kCsidBranch) && on.writable(kCamCc + pix::kCamnocRtTfeMain[2]));
+  CHECK(!on.writable(tfe1 + pix::wm(7)) && !on.writable(csid1 + pix::kCsidIppCfg0) && !on.writable(kCamCc + pix::kTfe[1].gdsc));
+  CHECK(!on.writable(kCamCc + pix::kTfe[1].pll) && !on.writable(tfe0 + pix::wm(6)) && !on.writable(tfe0 + pix::wm(9)));
+  CHECK(!on.writable(tfe0 + 0x2000) && !on.writable(tfe0 + pix::kWbGainR + 1) && !on.writable(csid0 + pix::kCsidFullBytes));
+  CHECK(!on.writable(pix::kTfe[0].tfe + 0x10000) && !on.writable(kBlocks[2].pa));
+}
+
+// The fallback: a pixel-path start that cannot work ends clean (everything off, the DMA lease back) with its failure, and the
+// RAW path then streams on the same hardware. The kernel turns pix off for the rest of the boot on such a failure.
+static void testPixFallback()
+{
+  struct Case {
+    const char *name;
+    void (*inject)(Board &);
+    int step;
+    StreamFailure failure;
+  };
+  const Case cases[] = {
+    {"gdsc", [](Board &b) { b.pixGdscStuck = true; }, kStepL3Clocks, StreamFailure::branch},
+    {"pll", [](Board &b) { b.pixPllNoLock = true; }, kStepL3Pll, StreamFailure::pll},
+    {"csid reset", [](Board &b) { b.pixCsidResetStuck = true; }, kStepL3CsidReset, StreamFailure::csidReset},
+    {"no frame", [](Board &b) { b.pixNoBufDone = true; }, kStepL3Stream, StreamFailure::noFrame},
+  };
+  for (const Case &k : cases) {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    k.inject(r.b);
+    r.ops.liveLimit = 5;
+    const StreamResult failed = r.run(Sensor::rear, pixOptions());
+    const bool resetStuck = k.failure == StreamFailure::csidReset;
+    if (!(failed.failedStep == -k.step && failed.failure == k.failure)) std::printf("  pix fallback %s: step %d\n", k.name, failed.failedStep);
+    CHECK(!failed.ok && failed.pix && failed.failedStep == -k.step && failed.failure == k.failure && r.ops.pixFrames == 0);
+    // (a failure before the frame memory's step never leased it)
+    CHECK(failed.cleanOff && (failed.bufferFreed || k.step < kStepL3Memory) && r.b.liveAllocatedBytes == 0);
+    if (!failed.cleanOff)
+      std::printf("  pix fallback %s: clean=%u freed=%u wmStopped=%u warnings=%u why=%s\n", k.name, failed.cleanOff, failed.bufferFreed,
+                  failed.wmStopped, failed.offWarnings, failed.why ? failed.why : "-");
+    for (auto &v : r.b.violations) std::printf("  violation (%s): %s\n", k.name, v.c_str());
+    CHECK(r.b.violations.empty() && r.b.smmuFaults == 0 && !r.b.pixWmEnabled() && !r.b.pixGdscOn(0) && !r.b.pixPllRunning(0));
+    (void)resetStuck;
+    // The same rig, the fault still present, pix off: the RAW path is untouched by it.
+    r.ops.liveFrames = 0;
+    r.ops.liveSequence = r.ops.liveSOF = 0;
+    StreamOptions raw = pixOptions();
+    raw.pix = false;
+    const StreamResult again = r.run(Sensor::rear, raw);
+    CHECK(again.ok && again.cleanOff && again.bufferFreed && r.ops.liveFrames == 5 && r.ops.pixFrames == 0 && r.b.violations.empty());
+  }
+  // A cancel in the middle of a pixel-path stream, and one before its first frame: clean both times, and a restart works.
+  L3Rig r;
+  r.b.scene[1] = 3;
+  for (const int step : {int(kStepL3Clocks), int(kStepL3Wm), int(kStepL3Csid), int(kStepL3Phy), 0}) {
+    r.ops.cancelStep = step;
+    r.ops.liveLimit = step ? 0 : 4;
+    r.ops.liveFrames = r.ops.pixFrames = 0;
+    r.ops.liveSequence = r.ops.liveSOF = 0;
+    r.ops.steps.clear();
+    const StreamResult res = r.run(Sensor::front, pixOptions());
+    for (auto &v : r.b.violations) std::printf("  violation (cancel %d): %s\n", step, v.c_str());
+    CHECK(res.cleanOff && (res.bufferFreed || (step && step < kStepL3Memory)) && r.b.liveAllocatedBytes == 0 && r.b.violations.empty() &&
+          !r.b.pixWmEnabled());
+    CHECK(step ? r.ops.pixFrames == 0 : (res.ok && r.ops.pixFrames == 4));
+    if (!res.cleanOff)
+      std::printf("  pix cancel %d: clean=%u freed=%u wmStopped=%u warnings=%u step=%d why=%s\n", step, res.cleanOff, res.bufferFreed,
+                  res.wmStopped, res.offWarnings, res.failedStep, res.why ? res.why : "-");
+  }
+}
+
+// The RSC transaction itself (CameraRpmh.h, which the board model's vrm callbacks run), over a register model like
+// bt_bringup_host.cpp's: completion is the TCS's own IRQ_STATUS bit only (GH6 a, PianoRpmhIrqOnly.h) — a stale CMD_STATUS
+// (every command reads kCmdCompleted, the IRQ bit clear) is polled to the deadline and never believed, the TCS is left and
+// skipped afterwards; rsc.irqOnly=0 (piano-rpmh-irq-only=0, the A/B's old side) still takes it; an IRQ bit that sets
+// completes at once and is cleared again by the reclaim.
+struct RpmhModel {
+  std::map<uint32_t, uint32_t> regs;
+  pianokeyboard::RscLayout l = pianokeyboard::rscLayout(0x00030000);
+  bool complete = true;
+  bool staleCmdStatus = false;
+  unsigned triggers = 0, sleeps = 0;
+};
+
+static void testRpmh()
+{
+  RpmhModel m;
+  for (unsigned t = 0; t < 3; ++t) m.regs[m.l.tcsStride * t + m.l.status] = 1;
+  RscIo io;
+  io.ctx = &m;
+  io.rd = [](void *c, uint32_t off) {
+    RpmhModel *x = static_cast<RpmhModel *>(c);
+    auto it = x->regs.find(off);
+    return it == x->regs.end() ? 0u : it->second;
+  };
+  io.wr = [](void *c, uint32_t off, uint32_t v) {
+    RpmhModel *x = static_cast<RpmhModel *>(c);
+    x->regs[off] = v;
+    for (unsigned t = 0; t < 3; ++t) {
+      const uint32_t at = x->l.tcsStride * t;
+      if (off == at + x->l.control && v == (kAmcEnable | kAmcTrigger)) {
+        ++x->triggers;
+        x->regs[at + x->l.status] = x->complete;
+        if (x->complete) x->regs[x->l.irqStatus] |= 1u << t;
+        if (x->staleCmdStatus) x->regs[at + x->l.cmdData + 4] = kCmdCompleted;
+      }
+      if (off == x->l.irqClear) x->regs[x->l.irqStatus] &= ~v;
+    }
+  };
+  io.sleepMs = [](void *c, unsigned) { ++static_cast<RpmhModel *>(c)->sleeps; };
+  Rsc rsc;
+  rsc.layout = m.l;
+  VrmResult res;
+  const RpmhCmd cmd = {0x30104, 1};
+  CHECK(rpmhSend(rsc, io, &cmd, 1, res) == 0 && res.tcs == 2 && res.done && m.triggers == 1 && (res.irq & 4u));
+  CHECK(m.regs[m.l.tcsStride * 2 + m.l.cmdAddr] == 0x30104 && !(m.regs[m.l.irqStatus] & 4u));   // reclaimed, IRQ bit cleared
+  m.complete = false;
+  m.staleCmdStatus = true;
+  CHECK(rpmhSend(rsc, io, &cmd, 1, res) == -60 && res.tcs == 2 && rsc.stuck[2] && !res.done && res.irq == 0);
+  CHECK(res.waited == kTcsPollMs && res.status[0] == kCmdCompleted && m.sleeps == kTcsPollMs);   // the stale word never believed
+  rsc.irqOnly = 0;
+  CHECK(rpmhSend(rsc, io, &cmd, 1, res) == 0 && res.tcs == 1 && res.done && res.irq == 0);   // the old OR rule takes it
+  CHECK(vrmSend(rsc, io, 0x30100, nullptr, 0, res) == -22 && rpmhSend(rsc, io, nullptr, 1, res) == -22);
+}
+
 static void testPlan()
 {
   const Plan p = parsePlan("c3rp,c2f,c3r,c3rs,c3f");
@@ -2895,8 +4473,19 @@ static void testPlan()
 
 int main()
 {
+  if (std::getenv("PIANO_CAMERA_HOST_PIX_ONLY")) {   // the pixel path's stream tests alone (a quick loop while working on it)
+    testPixStream();
+    testPixAf();
+    testPixCaf();
+    testPixNotApplied();
+    testPixFallback();
+    testFaststart();
+    std::printf(failures ? "camera_host (pix only): %d check(s) FAILED\n" : "camera_host (pix only): all checks passed\n", failures);
+    return failures ? 1 : 0;
+  }
   testInvalidWindow();
   testUnsafeDiagnosticStop();
+  testRpmh();
   testModeLayouts();
   testStartUnwind();
   testSurvey();
@@ -2909,6 +4498,7 @@ int main()
   testTabletC1();
   testAllowlist();
   testCci();
+  testCciAuxDeadline();
   testTables();
   testFrameStats();
   testL3Allowlist();
@@ -2918,14 +4508,35 @@ int main()
   testL3Stops();
   testSmmuRules();
   testL3Teardown();
+  testHfAxi();
   testL3Diagnostics();
   testExposureLoop();
+  testAeHighlightBoundary();
+  testAeV2Highlights();
+  testAeV2Damping();
+  testAeV2Bounds();
+  testAeV2Stream();
+  testLiveShutterGrid();
+  testLiveHighlightMeter();
+  testExposureSwitchReset();
+  testLiveExposureSteps();
+  testFocusSweep();
+  testLiveFocus();
+  testFocusFailSoft();
+  testFocusGuards();
   testIsp();
   testLiveStream();
   testBoundedLiveStream();
   testCameraSmmuFaultModeReadback();
   testReservedLiveDma();
+  testLiveReleaseTimeout();
   testLiveDmaFence();
+  testPixStream();
+  testPixAf();
+  testPixCaf();
+  testPixNotApplied();
+  testPixFallback();
+  testFaststart();
   testPlan();
   if (failures) {
     std::printf("camera_host: %d check(s) FAILED\n", failures);

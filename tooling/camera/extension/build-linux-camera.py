@@ -304,13 +304,17 @@ def _compile_cmd(cc: Path, sdk: Path, bin_dir: Path, out_path: Path, src_path: P
 def compile_targets(package: Path, version: str, build: str, *, cc: Path, sdk: Path, bin_dir: Path) -> None:
     frameworks = {
         HOST: ("Foundation", "SystemExtensions"),
-        EXT: ("Foundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics"),
+        EXT: ("Foundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
         CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
+    }
+    extra_flags = {
+        EXT: ("-Wl,-U,_CMIOExtensionPropertyStreamPosition",),
     }
     for identifier, bundle, executable, src_name in entries(package):
         setup_bundle(bundle, identifier, executable, version, build)
         out_bin = bundle / "Contents/MacOS" / executable
         cmd, env = _compile_cmd(cc, sdk, bin_dir, out_bin, SOURCE / src_name, objc=True)
+        cmd.extend(extra_flags.get(identifier, ()))
         for fw in frameworks[identifier]:
             cmd.extend(("-framework", fw))
         subprocess.run(cmd, check=True, env=env)

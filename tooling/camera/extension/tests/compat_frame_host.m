@@ -36,7 +36,7 @@ int main(int argc, const char **argv)
     CompatFrameProbe *source = [[CompatFrameProbe alloc] initWithWidth:1280 height:720 sensor:0];
     source.ready = dispatch_semaphore_create(0);
     CMIOExtensionStreamProperties *properties = [CMIOExtensionStreamProperties streamPropertiesWithDictionary:@{}];
-    properties.activeFormatIndex = @1;
+    properties.activeFormatIndex = @3;
     properties.frameDuration = timeDictionary(CMTimeMake(1, 30));
     properties.maxFrameDuration = timeDictionary(CMTimeMake(1, 30));
     assert([source setStreamProperties:properties error:NULL]);

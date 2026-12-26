@@ -23,10 +23,14 @@ python3 "$D/tooling/camera/sensor-tables.py" header "$D/data/camera" "$G/CameraT
 "${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror "${INC[@]}" -I "$D/drivers/include" -I "$G" "$P/tests/camera_host.cpp" \
   -o "$O/host-tests/camera_host"
 PIANO_CAMERA_MANIFEST="$D/data/camera/MANIFEST" "$O/host-tests/camera_host" || { echo "Error: PianoCamera host tests failed" >&2; exit 1; }
-# The survey headers hold no store: no str instruction and no assignment through a volatile pointer (level 1's only store is the SPMI
-# observer's read command, in PianoCamera.cpp). Level 2 stores only through CameraPower.h's put()/putQuiet() (the allowlist).
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/CameraHw.h" "$P/CameraSurvey.h"; then
-  echo "Error: a survey header has a store" >&2; exit 1
+for t in camera_pix_host camera_af_host camera_live_handover_host; do
+  "${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -pthread "${INC[@]}" -I "$D/drivers/include" -I "$G" \
+    "$P/tests/${t}.cpp" -o "$O/host-tests/${t}"
+  "$O/host-tests/${t}" || { echo "Error: PianoCamera ${t} failed" >&2; exit 1; }
+done
+# The survey and pure-arithmetic planner headers hold no store: no str instruction and no assignment through a volatile pointer.
+if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/CameraHw.h" "$P/CameraSurvey.h" "$P/CameraPix.h" "$P/CameraAf.h"; then
+  echo "Error: a survey/planner header has a store" >&2; exit 1
 fi
 for f in CameraPower.h CameraStream.h; do   # level 3 likewise through CameraStream.h's put()/putQuiet() (its own allowlist)
   if grep -nE 'ops\.wr(Quiet)?\(' "$P/$f" | grep -vE '^[0-9]+:    ops\.wr(Quiet)?\(pa, v(alue)?(, what)?\);$'; then
