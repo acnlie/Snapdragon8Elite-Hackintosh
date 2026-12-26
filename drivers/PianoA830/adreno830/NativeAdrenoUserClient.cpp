@@ -416,7 +416,8 @@ IOReturn NativeAdrenoUserClient::reserveWired(uint64_t bytes,uint64_t *reserved)
     const uint64_t mine_wired=__atomic_load_n(&pool_bytes_,__ATOMIC_RELAXED)+__atomic_load_n(&other_bytes_,__ATOMIC_RELAXED);
     if(mine_wired>proc_cap || bytes>proc_cap-mine_wired)
         return refuseAlloc(NativeAdrenoAllocWhyAllocCap,NativeAdrenoMethodBoAlloc,kIOReturnNoMemory,bytes,mine_wired,proc_cap,0);
-    const uint64_t global_cap=uint64_t(NativeAdrenoGlobalAllocCapDefault);
+    const uint32_t global_cap_mib=__atomic_load_n(&native_adreno_gpu_mem_global_alloc_cap_mib,__ATOMIC_RELAXED);
+    const uint64_t global_cap=global_cap_mib?(uint64_t(global_cap_mib)<<20):uint64_t(NativeAdrenoGlobalAllocCapDefault);
     uint64_t cur=__atomic_load_n(&native_adreno_gpu_non_render_wired_bytes,__ATOMIC_RELAXED);
     for(;;) {
         if(cur>global_cap || bytes>global_cap-cur)

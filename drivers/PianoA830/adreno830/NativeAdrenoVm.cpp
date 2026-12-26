@@ -99,6 +99,7 @@ extern "C" {volatile uint32_t native_adreno_gpu_mem_proc_cap_mib;}   /* r11.3: 0
 /* UniXNU-piano: the BoAlloc wired soft caps and the unique physical surface accounting; the board's probe reads piano-gpu-mem-alloc-cap-mib
  * and piano-gpu-mem-unique-surface, the initial values serve host tests and boot before it. */
 extern "C" {volatile uint32_t native_adreno_gpu_mem_alloc_cap_mib=NativeAdrenoAllocCapDefaultMib;}
+extern "C" {volatile uint32_t native_adreno_gpu_mem_global_alloc_cap_mib=0;}
 extern "C" {volatile uint32_t native_adreno_gpu_mem_unique_surface=1;}
 extern "C" {volatile uint64_t native_adreno_gpu_non_render_wired_bytes=0;}
 namespace {

@@ -112,7 +112,12 @@ if [ -n "${PIANO_SENSOR_PACK:-}" ]; then ADT_OUT=out/adt/piano-k27-addon.adt; ex
 # memory-adoption ADT the reference hardware runs (build-all-linux.sh defaults PIANO_MEM_MODE=adopted).
 MEM_ADOPTION_FLAG=
 if [ "${PIANO_MEM_MODE:-}" = adopted ]; then MEM_ADOPTION_FLAG=1; fi
-case " ${PIANO_EXTRA_ARGS:-} " in *piano-mem-mode=adopted*) MEM_ADOPTION_FLAG=1 ;; esac
+for _tok in ${PIANO_EXTRA_ARGS:-}; do
+  case "$_tok" in
+    piano-mem-mode=adopted) MEM_ADOPTION_FLAG=1 ;;
+    piano-mem-mode=*) MEM_ADOPTION_FLAG= ;;
+  esac
+done
 python3 tooling/adt/make-piano-adt.py "$ADT_OUT" --unique-chip-id "${UNIQUE_CHIP_ID:-47554e5941480001}" --data --trust \
   ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} ${MEM_ADOPTION_FLAG:+--memory-adoption} > /dev/null
 # PIANO_IDENTITY=vma2|piano|k114c (docs/identity.md): the machine identity of this build's images. vma2 (the default) is

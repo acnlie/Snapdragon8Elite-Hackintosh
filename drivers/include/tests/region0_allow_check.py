@@ -40,8 +40,15 @@ def main():
     if firmware_allow != json_allow:
         errors.append("allow: JSON and DarwinBoot region0 table disagree")
     firmware_region1 = [(int(a, 16), int(b, 16)) for a, b in re.findall(r"\{(0x[0-9a-f]+)ULL, (0x[0-9a-f]+)ULL\}", fw1)]
-    if firmware_region1 != [(a, b) for a, b, bank, *_ in table(src, "kAllowed") if bank == "Region1"]:
-        errors.append("allow: DarwinBoot and PianoExtraRam.h region1 bounds disagree")
+    header_region1 = [(a, b) for a, b, bank, *_ in table(src, "kAllowed") if bank == "Region1"]
+    if not header_region1:
+        errors.append("allow: PianoExtraRam.h missing Region1 envelope")
+    for fa, fb in firmware_region1:
+        if not any(ha <= fa and fb <= hb for ha, hb in header_region1):
+            errors.append("allow: DarwinBoot 0002 region1 span %#x..%#x outside PianoExtraRam.h envelope" % (fa, fb))
+    patch0006 = list(PATCH_DIR.glob("0006-*.patch"))
+    if not patch0006 or "DarwinMemPlanRegion1WcPool" not in patch0006[0].read_text():
+        errors.append("allow: DarwinBoot 0006 dynamic region1 WC scanner missing")
     if ja != allowed:
         errors.append("allow: JSON %s != header %s" % (ja, allowed))
     if [(a, b, n) for a, b, _, _, _, n in never] != jn:

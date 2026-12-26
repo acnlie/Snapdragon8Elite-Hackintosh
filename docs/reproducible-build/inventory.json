@@ -82,7 +82,7 @@
       "id": "kernel.src.NativeAdrenoVm.cpp",
       "category": "kernel",
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.cpp",
-      "sha256": "2f922e71d4b2e5f0c3bd58777535fbdf7b0a0df98e7fe0ba01260ae3c07b90f0",
+      "sha256": "c7176c45a7b1410db65d1514a8fad6c1256c2769d253bf1aee13f128859becc7",
       "origin": "upstream lenzhang/UniXNU-xiaomipad8pro@5ba8df86 (absorbed into first-party tree)",
       "class": "A",
       "status": "committed",
@@ -686,7 +686,7 @@
       "id": "script.build-native-image.sh",
       "category": "scripts",
       "path": "tooling/k27/build-native-image.sh",
-      "sha256": "395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b",
+      "sha256": "fdfa61929ee71eee96d95a8274e3a70cc389a989b2d045019c767e39216af0d3",
       "origin": "upstream lenzhang/UniXNU-xiaomipad8pro@5ba8df86 (absorbed into first-party tree)",
       "class": "A",
       "status": "committed",
@@ -933,7 +933,7 @@
       "id": "test.kernel.run-host-tests.py",
       "category": "test",
       "path": "drivers/PianoA830/adreno830/tests/run-host-tests.py",
-      "sha256": "12eb14e140a1e3669e61f4bf00ad46e6f61fd2d3ebdd1be53a15af4f48a29153",
+      "sha256": "641f6085aee644af6760c5536b1ee230679a61f3f0abc26da4c8591b13390dfb",
       "previous_sha256": "439d91122e587d6e3be5b7f19463db4bd182188505a5f03cfb8c6092e374eed6",
       "origin": "fix14-21g restore (metal-phase2). Owner: Lead.",
       "class": "A",
@@ -1148,7 +1148,7 @@
       "id": "header.kernel.NativeAdrenoVm.h",
       "category": "header",
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.h",
-      "sha256": "8d8ddd7c94c7f748a8e61e452007dda2affe567dae99aeb32bab00c424a3c03b",
+      "sha256": "a235e3901a45bdf412281f3d0e89dd3a320b94797060f8ce1e9242ab6a70c2f9",
       "previous_sha256": "9950799a89cf1153a970f6ece9e0bd37586597e4e984d0e9aa619fb1f255734d",
       "origin": "fix14-21g baseline + Round 5 rebase + RB-1..RB-4 + RB5c (2026-12-20)",
       "class": "A",
@@ -1346,7 +1346,7 @@
       "id": "script.boot_args.py",
       "category": "script",
       "path": "tooling/adt/boot_args.py",
-      "sha256": "64a139e77a83056f4a53eb859a3e5d7ba2f683a6279cbe2325fdfc5b932632d9",
+      "sha256": "09b3f6b8dd783e9bf64c6cb578f5ecb758422c4507f51b6eb70e6c07c77b03a8",
       "origin": "tooling/adt/boot_args.py (monorepo, first-party); overlaid from the fix14-era tree",
       "class": "A",
       "status": "committed"
@@ -1355,7 +1355,7 @@
       "id": "gate.check-kc-gates.py",
       "category": "gate",
       "path": "tools/check-kc-gates.py",
-      "sha256": "f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7",
+      "sha256": "ff9ae83dff3479cab5e023a23635d8bea445edcc250b0807d9b2d14666946170",
       "origin": "5 automatic KC/image binary hard gates (keep-set closure, NativeUfs symbol ABI, store guard, trustcache pairing, window cap)",
       "class": "A",
       "status": "committed",
@@ -1747,7 +1747,7 @@
     {
       "path": "tooling/firmware/build-fd.sh",
       "old_sha256": "5a78111066ad65c760ecc31bdb4022cbce27608f25f0fe0cbb744fef99439f95",
-      "new_sha256": "98d6a7a79fa60a098b990f88d33a5967b36a475dd82165cdd019c00a80b12ddd",
+      "new_sha256": "e54a8f455ecfad7f2dd8bb1b017be3b49739478e7dc8beea7f184d71c17eef2d",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -1771,7 +1771,7 @@
     {
       "path": "tooling/k27/build-native-image.sh",
       "old_sha256": "8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d",
-      "new_sha256": "395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b",
+      "new_sha256": "fdfa61929ee71eee96d95a8274e3a70cc389a989b2d045019c767e39216af0d3",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2179,7 +2179,7 @@
     {
       "path": "tools/check-kc-gates.py",
       "old_sha256": "1a5df35d13d293f0a97f08916f6641424609550b054fde0de5eb1bf57a79201a",
-      "new_sha256": "f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7",
+      "new_sha256": "ff9ae83dff3479cab5e023a23635d8bea445edcc250b0807d9b2d14666946170",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -2259,7 +2259,7 @@
     {
       "path": "tooling/adt/check-ram-window.py",
       "old_sha256": "a5c20753231baf5964766476d1d4525424dc88b68ecf5a3cbb984c8ea5c77bc6",
-      "new_sha256": "552ae61cd4193a805df8f33c711b27710763de3d53285c79732f4a0397e51069",
+      "new_sha256": "3a533bf33367e6de88fee6a6e124586df363b2a26a7232c65a7407fd37482244",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2267,7 +2267,7 @@
     {
       "path": "tooling/adt/make-piano-adt.py",
       "old_sha256": "255ad7deb53f6db08fcb7ea471fa8afc4069b5baf7899f93ccf3fb8cd9700b11",
-      "new_sha256": "ecfd952b8ee9345a6936a0dc5a7b83b8f6f69445b65420458d8aaf0af34ede47",
+      "new_sha256": "4d10931d140e1103320ddad2811e98f15f95c756b7bb78131b6d586afe87b294",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2723,7 +2723,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoUserClient.cpp",
       "old_sha256": "a4c97f6fd0f1e6a099c2dd616a85522411caf49ab0a7f0f11eed925aa3c99b31",
-      "new_sha256": "d791dccfae54143c93e6aa7789db5ecca9c8422860dd002898ade3e8424b37a0",
+      "new_sha256": "6ffa79654b6c1c1f10adedc557fce51221bbacb1ebbf81b107dcf66939aeab3f",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2739,7 +2739,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.cpp",
       "old_sha256": "53a93297282c07dd16853e721bdad3942cb22cfe700e00323a4294aeaba0b458",
-      "new_sha256": "2f922e71d4b2e5f0c3bd58777535fbdf7b0a0df98e7fe0ba01260ae3c07b90f0",
+      "new_sha256": "c7176c45a7b1410db65d1514a8fad6c1256c2769d253bf1aee13f128859becc7",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2747,7 +2747,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.h",
       "old_sha256": "ead18060b91dc840d8abd2744e03f17c3f6b6f7c49082f3b2681ec15e9ba8e09",
-      "new_sha256": "8d8ddd7c94c7f748a8e61e452007dda2affe567dae99aeb32bab00c424a3c03b",
+      "new_sha256": "a235e3901a45bdf412281f3d0e89dd3a320b94797060f8ce1e9242ab6a70c2f9",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2755,7 +2755,7 @@
     {
       "path": "drivers/PianoA830/adreno830/tests/run-host-tests.py",
       "old_sha256": "c3a61b1db374e7a555e2ab5a0a147f3d5171e38e139faabd7f0e1a5bac3e118f",
-      "new_sha256": "12eb14e140a1e3669e61f4bf00ad46e6f61fd2d3ebdd1be53a15af4f48a29153",
+      "new_sha256": "641f6085aee644af6760c5536b1ee230679a61f3f0abc26da4c8591b13390dfb",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2779,7 +2779,7 @@
     {
       "path": "drivers/PianoA830/board/PianoA830.cpp",
       "old_sha256": "611290d34fc8c098b78de14de5e3584115a6a9fb9529ff233e6d0d5b6aa95f58",
-      "new_sha256": "1350c10da214eeef41e9991829beae181b44b7eab46ec99f04b544ca57904b97",
+      "new_sha256": "93075b7f9429f1a230053a161e3746b26bc6262711c9f1f2e800c1df2cb4ba21",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3003,7 +3003,7 @@
     {
       "path": "tooling/linux/build-all-linux.sh",
       "old_sha256": "360f49a92ed94845d804e8f6d4f2b7efb073f81b815ae63c41d9abd3abd78269",
-      "new_sha256": "ccc23b83a0e4d426ffda3729f255748fc8cb97e0d3644ba1f9b329d284c35de9",
+      "new_sha256": "735e50cb4bb2c306b6975a6a714db678a11a53d9ebcfaf807cc75add074b3003",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3219,7 +3219,7 @@
     {
       "path": "tools/tests/test_memory_adoption_geometry.py",
       "old_sha256": "e6c97da9b2aa50ea945a82f468006d6d6357c630db6e23a4b8f0d78ada252ab5",
-      "new_sha256": "32ef636c6af4b9118e96f4fa99c8afb1b00c84f99962919d4ee0e19b5f0cb26b",
+      "new_sha256": "25a88838b21546de5030db80d97a9d66f06c13b952f226401f60e7f0c8210aca",
       "source": "public-main",
       "class": "A",
       "status": "committed"

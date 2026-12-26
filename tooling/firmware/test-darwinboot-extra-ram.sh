@@ -44,12 +44,18 @@ if [ "$have_checkout" = 1 ]; then
 else
   cd "$W"
   git apply --include=DarwinBootPkg/Driver/ExtraRam.h --include=Test/extra-ram.c "$D"/firmware/patches/darwinboot/0002-*.patch
+  git apply --include=DarwinBootPkg/Driver/MemoryAdoption.h --include=Test/memory-adoption.c "$D"/firmware/patches/darwinboot/0005-*.patch
+  git apply --include=DarwinBootPkg/Driver/MemoryAdoption.h --include=Test/memory-adoption.c --include=Test/dynamic-holes.c "$D"/firmware/patches/darwinboot/0006-*.patch
 fi
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/extra-ram.c -o extra-ram
 ./extra-ram
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I DarwinBootPkg/Driver \
   "$D/tooling/firmware/extra-ram-host.c" -o extra-ram-host
 ./extra-ram-host
+cc -std=c99 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/memory-adoption.c -o memory-adoption
+./memory-adoption
+cc -std=c99 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/dynamic-holes.c -o dynamic-holes
+./dynamic-holes
 if [ "$have_checkout" = 0 ]; then
   echo "RESULT PASS (checkout-independent extra-RAM tests)"
   exit 0

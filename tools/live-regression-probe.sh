@@ -23,15 +23,46 @@ bounded() {
   return $rc
 }
 
-# ---- 1. Available RAM (adopted window >= 22 GiB, else >= 20 GiB) ----
-mem_mode=$(sysctl -n kern.bootargs 2>/dev/null | grep -o 'piano-mem-mode=[a-z0-9]*' | head -1 | cut -d= -f2)
-[ -n "$mem_mode" ] || mem_mode=$(ioreg -r -p IODeviceTree -n chosen -l -d 1 2>/dev/null | grep -o 'piano-mem-mode=[a-z0-9]*' | head -1 | cut -d= -f2)
+# ---- 1. Available RAM (per-SKU floor from /chosen/darwinboot-dram-banks or PIANO_RAM_GB) ----
+# Last-occurrence-wins matches DarwinBoot and build-native-image.sh.
+mem_mode=$(sysctl -n kern.bootargs 2>/dev/null | grep -o 'piano-mem-mode=[a-z0-9]*' | tail -1 | cut -d= -f2)
+[ -n "$mem_mode" ] || mem_mode=$(ioreg -r -p IODeviceTree -n chosen -l -d 1 -w 0 2>/dev/null | grep -o 'piano-mem-mode=[a-z0-9]*' | tail -1 | cut -d= -f2)
 mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-if [ "$mem_mode" = "adopted" ]; then need=23622320128; else need=21474836480; fi
+# Sum physical DDR bank sizes from /chosen/darwinboot-dram-banks (array of 16-byte LE (Base, Size) entries).
+# Fails closed to 24 GiB when absent so a regressed 24 GiB boot never falsely passes.
+dram_banks_hex=$(ioreg -r -p IODeviceTree -n chosen -l -d 1 -w 0 2>/dev/null \
+  | sed -n 's/.*"darwinboot-dram-banks"[[:space:]]*=[[:space:]]*<\([0-9a-fA-F ]*\)>.*/\1/p' \
+  | tr -d '[:space:]' | head -1)
+dram_total=0
+off=0
+hex_len=${#dram_banks_hex}
+while [ $((off + 32)) -le "$hex_len" ]; do
+  sz_le=${dram_banks_hex:$((off + 16)):16}
+  sz_be="${sz_le:14:2}${sz_le:12:2}${sz_le:10:2}${sz_le:8:2}${sz_le:6:2}${sz_le:4:2}${sz_le:2:2}${sz_le:0:2}"
+  bank_sz=$((16#$sz_be))
+  dram_total=$((dram_total + bank_sz))
+  off=$((off + 32))
+done
+case "${PIANO_RAM_GB:-}" in
+  8|12|16|24) ram_tier="$PIANO_RAM_GB" ;;
+  *)
+    if [ "$dram_total" -ge 21474836480 ]; then ram_tier=24
+    elif [ "$dram_total" -ge 15032385536 ]; then ram_tier=16
+    elif [ "$dram_total" -ge 10737418240 ]; then ram_tier=12
+    elif [ "$dram_total" -ge 6442450944 ]; then ram_tier=8
+    else ram_tier=24
+    fi ;;
+esac
+case "$ram_tier" in
+  24) if [ "$mem_mode" = "adopted" ]; then need=23622320128; else need=21474836480; fi ;; # 22 / 20 GiB
+  16) if [ "$mem_mode" = "adopted" ]; then need=15032385536; else need=13421772800; fi ;; # 14 / 12.5 GiB
+  12) if [ "$mem_mode" = "adopted" ]; then need=10737418240; else need=8053063680;  fi ;; # 10 / 7.5 GiB
+  8)  if [ "$mem_mode" = "adopted" ]; then need=5905580032;  else need=4831838208;  fi ;; # 5.5 / 4.5 GiB
+esac
 if [ "$mem" -ge "$need" ] 2>/dev/null; then
-  add_result PASS "01 RAM" "hw.memsize=$mem >= $need (mem-mode=${mem_mode:-default})"
+  add_result PASS "01 RAM" "hw.memsize=$mem >= $need (tier=${ram_tier}G mem-mode=${mem_mode:-default})"
 else
-  add_result FAIL "01 RAM" "hw.memsize=$mem < $need (mem-mode=${mem_mode:-default})"
+  add_result FAIL "01 RAM" "hw.memsize=$mem < $need (tier=${ram_tier}G mem-mode=${mem_mode:-default})"
 fi
 
 # ---- 2. USB Host A2 (our PianoXhciHost controller registered) ----

@@ -94,6 +94,8 @@ class TestInstallVolatile(unittest.TestCase):
         self.assertEqual(install_volatile.select_variant_for_kb(15000000), "16g")
         self.assertEqual(install_volatile.select_variant_for_kb(13 * 1024 * 1024), "16g")
         self.assertEqual(install_volatile.select_variant_for_kb(11000000), "12g")
+        self.assertEqual(install_volatile.select_variant_for_kb(9 * 1024 * 1024), "12g")
+        self.assertEqual(install_volatile.select_variant_for_kb(7500000), "8g")
         self.assertEqual(install_volatile.select_variant_for_kb(None), "12g")
 
     def test_detect_ram_fallback_when_adb_missing(self):
@@ -158,6 +160,107 @@ class TestInstallVolatile(unittest.TestCase):
             self.assertIn(f"fastboot boot {pkg / 'boot-piano-macos-ram-24g.img'}",
                           proc.stdout)
             self.assertNotIn("fastboot flash", proc.stdout)
+
+    def test_universal_auto_and_8g_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            auto_data = b"\x01" * 16
+            img_8g = b"\x02" * 16
+            (pkg / "boot-piano-macos-ram-auto.img").write_bytes(auto_data)
+            (pkg / "boot-piano-macos-ram-8g.img").write_bytes(img_8g)
+            manifest = {"variants": [
+                {"ram": "auto", "file": "boot-piano-macos-ram-auto.img",
+                 "sha256": hashlib.sha256(auto_data).hexdigest(),
+                 "window": "0x57fe00000", "volatile_mib": 3072},
+                {"ram": "8g", "file": "boot-piano-macos-ram-8g.img",
+                 "sha256": hashlib.sha256(img_8g).hexdigest(),
+                 "window": "0x17fe00000", "volatile_mib": 1536},
+            ]}
+            (pkg / "manifest.json").write_text(__import__("json").dumps(manifest))
+            # Explicit --ram 8 picks the exact 8g entry; --ram 16 falls back to universal auto; --ram auto picks auto.
+            for ram_arg, want_file in (("8", "boot-piano-macos-ram-8g.img"),
+                                       ("16", "boot-piano-macos-ram-auto.img"),
+                                       ("auto", "boot-piano-macos-ram-auto.img")):
+                proc = subprocess.run(
+                    [sys.executable, str(TOOLS / "install-volatile.py"),
+                     "--ram", ram_arg, "--package-dir", str(pkg)],
+                    capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"ram={ram_arg}: {proc.stderr}")
+                self.assertIn(f"fastboot boot {pkg / want_file}", proc.stdout)
+
+
+class TestLiveRegressionProbe(unittest.TestCase):
+    @staticmethod
+    def _banks_hex(sizes):
+        import struct
+        out = []
+        base = 0x80000000
+        for idx, sz in enumerate(sizes):
+            b = base if idx == 0 else 0x880000000
+            out.append(struct.pack("<QQ", b, sz).hex())
+        while len(out) < 4:
+            out.append("00" * 16)
+        return "".join(out)
+
+    def _run_ram_check(self, memsize, bootargs, banks_hex="", extra_env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp)
+            # Stub sysctl and ioreg; probe check 01 only needs those two.
+            (stub / "sysctl").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ] && [ "$2" = "kern.bootargs" ]; then printf "%s\n" "$STUB_BOOTARGS"; exit 0; fi\n'
+                'if [ "$1" = "-n" ] && [ "$2" = "hw.memsize" ]; then printf "%s\n" "$STUB_MEMSIZE"; exit 0; fi\n'
+                "exit 0\n"
+            )
+            (stub / "sysctl").chmod(0o755)
+            (stub / "ioreg").write_text(
+                "#!/bin/sh\n"
+                'if [ -n "$STUB_BANKS" ]; then printf "  \\"darwinboot-dram-banks\\" = <%s>\\n" "$STUB_BANKS"; fi\n'
+                "exit 0\n"
+            )
+            (stub / "ioreg").chmod(0o755)
+            # Extract lines 1..60 up to check 02 so the test runs instantaneously without diskutil/system_profiler.
+            src = (TOOLS / "live-regression-probe.sh").read_text()
+            head = src.split("# ---- 2. USB Host A2", 1)[0]
+            harness = head + '\necho "${results[0]}"\n'
+            env = {
+                "PATH": f"{stub}:/usr/bin:/bin",
+                "STUB_BOOTARGS": bootargs,
+                "STUB_MEMSIZE": str(memsize),
+                "STUB_BANKS": banks_hex,
+            }
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip()
+
+    def test_multi_sku_ram_floors_and_regression_detection(self):
+        # Real 16 GiB hardware banks (2 GiB + 14 GiB) at 15.05 GiB adopted -> PASS
+        banks_16 = self._banks_hex([0x80000000, 0x380000000])
+        out = self._run_ram_check(16162627584, "piano-mem-mode=adopted", banks_16)
+        self.assertTrue(out.startswith("PASS|01 RAM|"), out)
+        self.assertIn("tier=16G", out)
+        # 16 GiB standard at 13.00 GiB -> PASS; regressed to 8 GiB -> FAIL
+        out_std = self._run_ram_check(13956546560, "piano-mem-mode=adopted piano-mem-mode=standard", banks_16)
+        self.assertTrue(out_std.startswith("PASS|01 RAM|"), out_std)
+        self.assertIn("mem-mode=standard", out_std)
+        out_reg16 = self._run_ram_check(8589934592, "piano-mem-mode=adopted", banks_16)
+        self.assertTrue(out_reg16.startswith("FAIL|01 RAM|"), out_reg16)
+        # 24 GiB banks (2 GiB + 22 GiB): 23 GiB adopted PASS, 15 GiB regression FAIL
+        banks_24 = self._banks_hex([0x80000000, 0x580000000])
+        self.assertTrue(self._run_ram_check(24800000000, "piano-mem-mode=adopted", banks_24).startswith("PASS|01 RAM|"))
+        self.assertTrue(self._run_ram_check(16162627584, "piano-mem-mode=adopted", banks_24).startswith("FAIL|01 RAM|"))
+        # 12 GiB banks (2 GiB + 10 GiB) & 8 GiB banks (2 GiB + 6 GiB)
+        banks_12 = self._banks_hex([0x80000000, 0x280000000])
+        self.assertTrue(self._run_ram_check(11500000000, "piano-mem-mode=adopted", banks_12).startswith("PASS|01 RAM|"))
+        self.assertTrue(self._run_ram_check(8589934592, "piano-mem-mode=standard", banks_12).startswith("PASS|01 RAM|"))
+        banks_8 = self._banks_hex([0x80000000, 0x180000000])
+        self.assertTrue(self._run_ram_check(6800000000, "piano-mem-mode=adopted", banks_8).startswith("PASS|01 RAM|"))
+        self.assertTrue(self._run_ram_check(5368709120, "piano-mem-mode=standard", banks_8).startswith("PASS|01 RAM|"))
+        # Missing banks fails closed to 24 GiB floor unless PIANO_RAM_GB overrides.
+        self.assertTrue(self._run_ram_check(16162627584, "piano-mem-mode=adopted", "").startswith("FAIL|01 RAM|"))
+        self.assertTrue(self._run_ram_check(16162627584, "piano-mem-mode=adopted", "", {"PIANO_RAM_GB": "16"}).startswith("PASS|01 RAM|"))
 
 
 class TestDoctor(unittest.TestCase):

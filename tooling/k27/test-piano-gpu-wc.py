@@ -66,6 +66,19 @@ def test(lib, driver):
         assert check(1, subset, len(subset), base + 2 * SLAB, base + SLAB)
         assert not check(1, subset, len(subset), base + 2 * SLAB - 1, base + SLAB)
 
+    # Cross-HyperOS shifted region1 holes (e.g. OS4.0.5 802 MiB layout and a shifted OS4.0.7 slab)
+    # must be accepted under invariant validation so firmware revisions do not break WC mode.
+    os405_shifted = records(
+        (0x880000000, 754 * (1 << 20), 1, 1),
+        (0x8b0000000, 20 * (1 << 20), 1, 1),
+        (0x8b1800000, 28 * (1 << 20), 1, 1),
+    )
+    os407_shifted = records((0x8af800000, SLAB, 1, 1))
+    for check in (match, driver.match):
+        assert check(1, os405_shifted, len(os405_shifted), WINDOW, 0x8b1800000)
+        assert check(1, os407_shifted, len(os407_shifted), WINDOW, 0x8af800000)
+        assert not check(1, os407_shifted, len(os407_shifted), 0x8af800000, 0x8af800000)  # window_base guard
+
     for malformed in (
         None, b'', payload[:136], payload[:-1], payload + b'\0', records(),
         payload[:24], payload[:48],
@@ -73,7 +86,8 @@ def test(lib, driver):
         records(RUNS[0], RUNS[0]), records(RUNS[0], (base + SLAB, SLAB, 1, 1)),
         records(RUNS[0], (base + SLAB, SLAB, 0, 3)),
         records((base + SLAB, SLAB, 0, 3), RUNS[0]),
-        records(RUNS[0], (base + RUNS[0][1], SLAB, 1, 1)),  # crosses into the first hole
+        records((0x87fe00000, SLAB, 1, 1)),                 # below region1 base
+        records((0x8bfe00000, SLAB * 2, 1, 1)),             # crosses past region1 end 0x8c0000000
         records(RUNS[0], (base + 4096, SLAB, 1, 1)), records(RUNS[0], (base, 0, 1, 1)),
         records(RUNS[0], (base + SLAB, 0, 0, 3)),
         records(RUNS[0], (0xffffffffffc00000, SLAB * 2, 1, 1)),

@@ -128,6 +128,7 @@ jobs:
             --unique-chip-id 47554e5941480001 \
             --identity configs/k273-adt.toml \
             --machine-env "$RUNNER_TEMP/ci-machine.env" \
+            --extra-ram \
             --no-bt-address
       - name: Gate 6A boot properties (profile tail synthesized onto the generated ADT)
         run: |

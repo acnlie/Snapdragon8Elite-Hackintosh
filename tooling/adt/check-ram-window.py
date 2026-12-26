@@ -17,6 +17,12 @@ from pathlib import Path
 DEVICE = Path(__file__).resolve().parents[2]
 RUN = (0x8c0000000, 0xe00000000)           # 9/13/21 GiB tiers on the 24 GiB board
 RUN_ADOPTED = (0x880000000, 0xe00000000)          # the 22 GiB adopted window on the 24 GiB board
+RUN_ADOPTED_16G = (0x880000000, 0xc00000000)      # the 14 GiB adopted window on the 16 GiB board
+RUN_ADOPTED_12G = (0x880000000, 0xb00000000)      # the 10 GiB adopted window on the 12 GiB board
+RUN_ADOPTED_8G = (0x880000000, 0xa00000000)       # the 6 GiB adopted window on the 8 GiB board
+ADOPTED_8G_WINDOW = 0x180000000
+ADOPTED_12G_WINDOW = 0x280000000
+ADOPTED_16G_WINDOW = 0x380000000
 ADOPTED_WINDOW_MAX = 0x580000000                  # DARWIN_WINDOW_MAX after darwinboot 0005
 REGION0_BASE, REGION0_END = 0x80000000, 0x100000000
 # Region1's three hard-coded holes (not 2 MiB aligned; the adopted window is
@@ -26,8 +32,8 @@ REGION1_HOLES = ((0x8af6fd000, 0x8b0000000), (0x8b5500000, 0x8b5700000),
 # Region0's static black list (mirrors MemoryAdoption.h's DarwinPianoRegion0Blacklist):
 # the boot artifacts and firmware carves never adopted.
 REGION0_BLACKLIST = (
-    (0x80000000, 0x89e00000), (0x9b000000, 0xa7000000),
-    (0xb8000000, 0xbd980000), (0xd4e00000, 0xd4f00000), (0xd7f00000, 0xd8000000),
+    (0x80000000, 0x89e00000), (0x9b000000, 0xa6180000),
+    (0xb8000000, 0xbd980000), (0xd4e00000, 0xd5100000), (0xd7f00000, 0xd8000000),
     (0xd8000000, 0xe3800000), (0xf3800000, 0x100000000),
 )
 BLOCK = 0x200000
@@ -143,7 +149,17 @@ def main():
     request = c.get('darwinboot-memory-size', 0x10000000)
     dram = (c['dram-base'], c['dram-base'] + c['dram-size'])
     adopted = c.get('adopted', False)
-    run = RUN_ADOPTED if adopted else RUN
+    if adopted:
+        if request <= ADOPTED_8G_WINDOW:
+            run = RUN_ADOPTED_8G
+        elif request <= ADOPTED_12G_WINDOW:
+            run = RUN_ADOPTED_12G
+        elif request <= ADOPTED_16G_WINDOW:
+            run = RUN_ADOPTED_16G
+        else:
+            run = RUN_ADOPTED
+    else:
+        run = RUN
     window_max = ADOPTED_WINDOW_MAX if adopted else DARWIN_WINDOW_MAX
     start = (run[0] + BLOCK - 1) // BLOCK * BLOCK + (base & (BLOCK - 1))
     avail = run[1] - start

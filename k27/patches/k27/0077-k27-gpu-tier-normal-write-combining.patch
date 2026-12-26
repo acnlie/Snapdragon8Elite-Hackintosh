@@ -87,7 +87,7 @@ new file mode 100644
 index 0000000..771ed33
 --- /dev/null
 +++ b/osfmk/arm/pmap/pmap_piano_gpu_wc.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,129 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +#ifndef PMAP_PIANO_GPU_WC_H
 +#define PMAP_PIANO_GPU_WC_H
@@ -95,8 +95,8 @@ index 0000000..771ed33
 +#include <stddef.h>
 +#include <stdint.h>
 +
-+/* DarwinBoot 0002 publishes 16 LE {base, size, bank, use} records.
-+ * Keep the bounds in sync with PianoExtraRam.h and DarwinBoot ExtraRam.h.
++/* DarwinBoot 0002/0006 publishes 16 LE {base, size, bank, use} records.
++ * Validate region1 invariants against the SM8750 region1 envelope below window_base.
 + */
 +#define PIANO_GPU_WC_RUNS 8
 +
@@ -148,9 +148,7 @@ index 0000000..771ed33
 +    struct piano_gpu_wc_run runs[PIANO_GPU_WC_RUNS])
 +{
 +	static const struct piano_gpu_wc_run allowed[] = {
-+		{0x880000000ULL, 0x8af6fd000ULL},
-+		{0x8b0000000ULL, 0x8b5500000ULL},
-+		{0x8b5700000ULL, 0x8b7500000ULL}
++		{0x880000000ULL, 0x8c0000000ULL}
 +	};
 +	const uint64_t slab_mask = (1ULL << 21) - 1;
 +	if ((mode != 1 && mode != 2) || !property || length != 16 * 24) {

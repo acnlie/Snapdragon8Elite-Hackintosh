@@ -3,7 +3,7 @@
 # FD A (out/fd/piano-uefi-A-bundled.fd) with every delta of firmware/patches/: tooling/firmware/setup-mu.sh, then
 # tooling/unixnu.sh build firmware (DarwinBoot from out/deps/DarwinBoot with firmware/patches/darwinboot/), checked and stamped:
 #   <fd>.ram-payload-first   its SHA-256: UniXNU.efi has firmware/patches/unixnu/0001 (a boot image's RAM payload wins over the ESP)
-#   <fd>.ram-window          its SHA-256 and DarwinBoot's maximum window bound. The 21 GiB-capable FD also serves 9 and 13 GiB ADTs.
+#   <fd>.ram-window          its SHA-256 and DarwinBoot's maximum window bound. The 22 GiB-capable FD serves 8/12/16/24 GiB and auto ADTs.
 # The previous FD is kept as <fd>.prev (with its stamps): the rollback when the new one does not boot.
 #   tooling/firmware/build-fd.sh          JOBS (default 10); the log is out/fd/build-A-bundled.log
 set -euo pipefail
@@ -21,6 +21,8 @@ ln -sfn "$R/piano-uefi-UniXNU-piano/uefi/Binaries/piano" "$M/Binaries/piano"
 tooling/unixnu.sh build firmware --skip-preflight -j "${JOBS:-10}" > out/fd/build-A-bundled.log 2>&1 || { tail -20 out/fd/build-A-bundled.log; exit 1; }
 grep -F '#define DARWIN_WINDOW_MAX   0x580000000ULL' out/deps/DarwinBoot/DarwinBootPkg/Driver/WindowSize.h >/dev/null \
   || { echo "DarwinBoot source lacks the 22 GiB window bound" >&2; exit 1; }
+grep -F '#define DARWIN_ADOPTED_FLOOR' out/deps/DarwinBoot/DarwinBootPkg/Driver/MemoryAdoption.h >/dev/null \
+  || { echo "DarwinBoot source lacks firmware/patches/darwinboot/0006 (dynamic holes / universal DRAM discovery)" >&2; exit 1; }
 strings -a "$B/AARCH64/UniXNU.efi" | grep -F 'config: volume %s' >/dev/null \
   || { echo "UniXNU.efi lacks firmware/patches/unixnu/0001 (config: volume)" >&2; exit 1; }
 python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks the DarwinBoot RAM-window patch" >&2; exit 1; }
@@ -45,4 +47,4 @@ cp "$B/FV/SILICIUM_UEFI.fd" "$FD_FILE"
 SUM=$(piano_sha256_file "$FD_FILE")
 echo "$SUM" > "$FD_FILE.ram-payload-first"
 echo "$SUM 0x580000000" > "$FD_FILE.ram-window"
-echo "$FD_FILE: sha256 $SUM (RAM payload first; RAM window up to 22 GiB, compatible with 9/13/21 GiB ADTs)"
+echo "$FD_FILE: sha256 $SUM (RAM payload first; RAM window up to 22 GiB, compatible with 8/12/16/24 GiB and auto ADTs)"

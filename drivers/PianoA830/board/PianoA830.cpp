@@ -33,6 +33,7 @@
 #include <IOKit/graphics/IOAccelerator.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <mach/vm_param.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -60,6 +61,7 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "NativeAdrenoPoolBypass.h"   // GPU-PAGED P0b: machdep.piano_gpu_pool_bypass, machdep.piano_gpu_paged
 #include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
 #include "NativeAdrenoPagedLine.h"    // GPU-PAGED P1: machdep.piano_gpu_pt
+#include "NativeAdrenoAdaptiveCaps.h" // Adaptive 12/16/24 GiB GPU memory caps from max_mem
 #include "DisplayHold.h"
 #include "FrameTrace.h"               // erhai: machdep.erhai_trace_gpu_on, the frame timeline ring (off by default)
 extern "C" ErhaiTraceRing erhai_trace_gpu;
@@ -1598,6 +1600,12 @@ bool gpuMemPagedArg()
   if (!PE_parse_boot_argn("piano-gpu-mem", value, sizeof value - 1)) return false;
   return !strncmp(value, "paged", sizeof value);
 }
+bool gpuMemCapsFixedArg()
+{
+  char value[16] = {};
+  if (!PE_parse_boot_argn("piano-gpu-mem-caps", value, sizeof value - 1)) return false;
+  return !strncmp(value, "fixed", sizeof value);
+}
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -2431,12 +2439,24 @@ IOService *PianoA830::probe(IOService *provider, SInt32 *score)
 {
   gLevel = bootArg("piano-gpu", 0);
   NativeAdrenoMemory::setUnmappedUser(bootArg("piano-gpu-user-vm", 0) == 1);
-  // GPU-PAGED P1: the VM's mode and its limits, before the bring-up thread reaches S3
+  // GPU-PAGED P1 + adaptive multi-SKU caps: scale default VM and wired caps from max_mem
+  // (12/16/24 GiB) unless piano-gpu-mem-caps=fixed or explicit per-cap overrides are given.
   __atomic_store_n(&native_adreno_gpu_mem_paged, gpuMemPagedArg() ? 1u : 0u, __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_mem_cap_mib, bootArg("piano-gpu-mem-cap-mib", 0), __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("piano-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_mem_proc_cap_mib, bootArg("piano-gpu-mem-proc-cap-mib", 0), __ATOMIC_RELEASE);  // r11.3: 0 = 2048
-  __atomic_store_n(&native_adreno_gpu_mem_alloc_cap_mib, bootArg("piano-gpu-mem-alloc-cap-mib", NativeAdrenoAllocCapDefaultMib), __ATOMIC_RELEASE);  // 0 = off
+  {
+    NativeAdrenoCapOverrides ov{};
+    ov.has_paged_cap = PE_parse_boot_argn("piano-gpu-mem-cap-mib", &ov.paged_cap_mib, sizeof ov.paged_cap_mib);
+    ov.has_ws_reserve = PE_parse_boot_argn("piano-gpu-mem-ws-reserve-mib", &ov.ws_reserve_mib, sizeof ov.ws_reserve_mib);
+    ov.has_proc_cap = PE_parse_boot_argn("piano-gpu-mem-proc-cap-mib", &ov.proc_cap_mib, sizeof ov.proc_cap_mib);
+    ov.has_alloc_cap = PE_parse_boot_argn("piano-gpu-mem-alloc-cap-mib", &ov.alloc_cap_mib, sizeof ov.alloc_cap_mib);
+    ov.has_global_alloc_cap = PE_parse_boot_argn("piano-gpu-mem-global-alloc-cap-mib", &ov.global_alloc_cap_mib, sizeof ov.global_alloc_cap_mib);
+    ov.fixed_legacy_24g = gpuMemCapsFixedArg();
+    const NativeAdrenoAdaptiveCaps caps = nativeAdrenoResolveAdaptiveCaps(max_mem, ov);
+    __atomic_store_n(&native_adreno_gpu_mem_cap_mib, caps.paged_cap_mib, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, caps.ws_reserve_mib, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_gpu_mem_proc_cap_mib, caps.proc_cap_mib, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_gpu_mem_alloc_cap_mib, caps.alloc_cap_mib, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_gpu_mem_global_alloc_cap_mib, caps.global_alloc_cap_mib, __ATOMIC_RELEASE);
+  }
   __atomic_store_n(&native_adreno_gpu_mem_unique_surface, bootArg("piano-gpu-mem-unique-surface", 1) != 0 ? 1u : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("piano-gpu-pt-audit", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_pt_2m, bootArg("piano-gpu-pt-2m", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
@@ -2557,13 +2577,18 @@ bool PianoA830::start(IOService *provider)
           NativeAdrenoMemory::unmappedUser() ? "unmapped-vm" : "mapped-control");
   piano_a830_note("pool bypass: piano-gpu-pool-bypass=%u at start (GPU-PAGED P0b; machdep.piano_gpu_pool_bypass switches it, "
           "machdep.piano_gpu_paged has the per-path figures)", unsigned(__atomic_load_n(&native_adreno_pool_bypass, __ATOMIC_ACQUIRE)));
-  piano_a830_note("gpu mem: piano-gpu-mem=%s (GPU-PAGED P1): %s; cap %u MiB, render-server reserve %u MiB, audit every %u s "
+  piano_a830_note("gpu mem: piano-gpu-mem=%s (GPU-PAGED P1): %s; max_mem %llu MiB, cap %u MiB, render-server reserve %u MiB, "
+          "proc-cap %u MiB, alloc-cap %u MiB, global-alloc-cap %u MiB, audit every %u s "
           "(machdep.piano_gpu_pt, machdep.piano_gpu_pt_audit)",
           __atomic_load_n(&native_adreno_gpu_mem_paged, __ATOMIC_ACQUIRE) ? "paged" : "pool",
           __atomic_load_n(&native_adreno_gpu_mem_paged, __ATOMIC_ACQUIRE) ?
             "no BO pool, page tables on demand, one record per mapping" : "the BO pool and the preallocated tables as before",
+          (unsigned long long)(max_mem >> 20),
           unsigned(native_adreno_gpu_mem_cap_mib ? native_adreno_gpu_mem_cap_mib : uint32_t(NativeAdrenoVmPagedCapDefault >> 20)),
           unsigned(native_adreno_gpu_mem_reserve_mib ? native_adreno_gpu_mem_reserve_mib : uint32_t(NativeAdrenoVmPagedReserveDefault >> 20)),
+          unsigned(native_adreno_gpu_mem_proc_cap_mib ? native_adreno_gpu_mem_proc_cap_mib : uint32_t(NativeAdrenoProcCapDefault >> 20)),
+          unsigned(native_adreno_gpu_mem_alloc_cap_mib),
+          unsigned(native_adreno_gpu_mem_global_alloc_cap_mib ? native_adreno_gpu_mem_global_alloc_cap_mib : uint32_t(NativeAdrenoGlobalAllocCapDefault >> 20)),
           unsigned(native_adreno_gpu_pt_audit_s));
   if (__atomic_load_n(&native_adreno_pt_2m, __ATOMIC_ACQUIRE))
     piano_a830_note("gpu pt-2m: piano-gpu-pt-2m=1: ARMv8 SMMU L2 2 MiB block hugepages + 2 MiB contiguous backing enabled (l2b in machdep.piano_gpu_pt)");

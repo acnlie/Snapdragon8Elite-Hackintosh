@@ -103,6 +103,7 @@ KNOWN = {
     'test_p1wire': (['NativeAdrenoMemory.cpp'], [], None, 'GPU-PAGED P1b'),
     # UniXNU-piano (2026-11-22, GPU-PAGED P0b): the pool bypass through the user client (test_userclient's fixture and doubles)
     'test_poolbypass': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P0b'),
+    'test_adaptive_caps': ([], [], None, 'adaptive RAM caps'),
     'test_a830gputier': ([], [], None, 'RAM16G R1'),
     'test_tier_boalloc': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'RAM16G R1'),
     'test_timer': (['NativeAdrenoTimer.cpp'], [],

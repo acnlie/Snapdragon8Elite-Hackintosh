@@ -51,24 +51,58 @@ RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', DEVICE / 'unixnu-research'))
 
 # The DRAM ranges: dts/piano.dts and configs/board.toml carry the 13 GiB run 0x8c0000000..0xc00000000; generate() caps an
 # owned-memory request at min(0x540000000, payload dram_size), so the 21 GiB tier needs both grown to 0x540000000.
+DRAM_6G = '0x180000000'
+DRAM_6G_INT = 0x180000000
+DRAM_10G = '0x280000000'
+DRAM_10G_INT = 0x280000000
 DRAM_13G = 0x340000000
+DRAM_14G = '0x380000000'
+DRAM_14G_INT = 0x380000000
 DRAM_21G = '0x540000000'
 DRAM_21G_INT = 0x540000000
 DRAM_22G = '0x580000000'
 
 
-def dram_size_for(owned_memory_size):
-    """The payload dram_size an owned-memory request needs: None keeps the DTS/board's 13 GiB range (a 9 or 13 GiB window
-    fits inside it unchanged); above it, the whole 0x540000000 range."""
+def dram_size_for(owned_memory_size, memory_adoption=False):
+    """The payload dram_size an owned-memory request needs:
+    - standard (memory_adoption=False): None keeps the DTS/board's 13 GiB range at 0x8c0000000;
+      (13 GiB, 21 GiB] grows to 0x540000000 at 0x8c0000000; above 21 GiB grows to 0x580000000 at 0x880000000.
+    - adopted (memory_adoption=True): always anchors /memory at 0x880000000 with the smallest
+      SKU span (6 GiB / 10 GiB / 14 GiB / 22 GiB) covering owned_memory_size."""
+    if memory_adoption:
+        if owned_memory_size <= DRAM_6G_INT:
+            return DRAM_6G
+        if owned_memory_size <= DRAM_10G_INT:
+            return DRAM_10G
+        if owned_memory_size <= DRAM_14G_INT:
+            return DRAM_14G
+        return DRAM_22G
     if owned_memory_size > DRAM_21G_INT:
         return DRAM_22G
     return DRAM_21G if owned_memory_size > DRAM_13G else None
 
 
 def dram_grow_command(dtb):
-    """fdtput growing the temporary dtb's /memory@8c0000000 to 0x8c0000000 + 0x540000000 (two-cell size)."""
+    """fdtput growing the temporary dtb's /memory@8c0000000 to 0x8c0000000 + 0x540000000 (two-cell size; keeps the 21 GiB tier's base)."""
     return ['fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg', '8', 'c0000000', '5', '40000000']
 
+
+def dram_grow_6g_command(dtb):
+    """fdtput setting the temporary dtb's /memory@8c0000000 to 0x880000000 + 0x180000000
+    (two-cell size; the 8 GiB board's adopted 6 GiB window span)."""
+    return ['fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg', '8', '80000000', '1', '80000000']
+
+
+def dram_grow_10g_command(dtb):
+    """fdtput setting the temporary dtb's /memory@8c0000000 to 0x880000000 + 0x280000000
+    (two-cell size; the 12 GiB board's adopted 10 GiB window span)."""
+    return ['fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg', '8', '80000000', '2', '80000000']
+
+
+def dram_grow_14g_command(dtb):
+    """fdtput growing the temporary dtb's /memory@8c0000000 to 0x880000000 + 0x380000000
+    (two-cell size; the 16 GiB board's adopted 14 GiB window span)."""
+    return ['fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg', '8', '80000000', '3', '80000000']
 
 
 def dram_grow_22g_command(dtb):
@@ -473,10 +507,17 @@ def main():
     # dram_size so the request passes; 9/13 GiB (and the 13 GiB default) keep the range untouched.
     owned = config.get('payload', {}).get('adt', {}).get('owned_memory_size')
     if owned:
-        grown = dram_size_for(int(owned, 0) if isinstance(owned, str) else int(owned))
+        grown = dram_size_for(int(owned, 0) if isinstance(owned, str) else int(owned),
+                              memory_adoption=a.memory_adoption)
         if grown:
             if grown == DRAM_22G:
                 subprocess.run(dram_grow_22g_command(dtb), check=True)
+            elif grown == DRAM_14G:
+                subprocess.run(dram_grow_14g_command(dtb), check=True)
+            elif grown == DRAM_10G:
+                subprocess.run(dram_grow_10g_command(dtb), check=True)
+            elif grown == DRAM_6G:
+                subprocess.run(dram_grow_6g_command(dtb), check=True)
             else:
                 subprocess.run(dram_grow_command(dtb), check=True)
             config['payload']['dram_size'] = grown

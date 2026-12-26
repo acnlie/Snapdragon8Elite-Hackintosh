@@ -17,7 +17,7 @@ PC every day. Pure Python, zero third-party dependencies, safe & idempotent:
   5. NEVER writes 3-codes, MACs, serials or personal LBAs (the store LBA only via --data-store-lba).
 
     deploy-esp-multiboot.py --esp-mount /boot/efi --kc KC --adt ADT --trust TRUST --seed SEED [--firmware-dir DIR]
-                            [--profile PATH] [--data-store-lba N] [--root-part NAME]
+                            [--profile PATH] [--mem-mode auto|adopted|standard] [--data-store-lba N] [--root-part NAME]
                             [--linux-kernel K] [--linux-dtb D] [--linux-root PART] [--logo-bmp BMP]
                             [--keep-prev] [--ram-dir DIR] [--dry-run]
 """
@@ -66,11 +66,34 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def boot_args(profile_path, root_part, data_store_lba):
-    """The macos entry's boot line: the profile's tokens with the root part and the store binding replaced."""
+def adt_has_memory_adoption(adt_path):
+    """Return True when ADT_PATH is an Apple Device Tree with /chosen/darwinboot-memory-excluded."""
+    if adt_path is None:
+        return False
+    path = Path(adt_path)
+    if not path.is_file():
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location('piano_adt_dump', D / 'tooling/adt/adt-dump.py')
+        adt_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adt_mod)
+        (_, children), _ = adt_mod.parse(path.read_bytes())
+    except Exception:
+        return False
+    for props, _ in children:
+        named = dict(props)
+        if named.get('name', b'').rstrip(b'\0') == b'chosen':
+            return 'darwinboot-memory-excluded' in named
+    return False
+
+
+def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard'):
+    """The macos entry's boot line: the profile's tokens with root part, memory mode, and store binding applied."""
     profile = tomllib.loads(Path(profile_path).read_text())
     args = [a for a in profile.get('args', [])
-            if not a.startswith(('native-ufs-root-part=', 'data-persist=', 'data-store-lba='))]
+            if not a.startswith(('native-ufs-root-part=', 'data-persist=', 'data-store-lba=', 'piano-mem-mode='))]
+    if mem_mode == 'adopted':
+        args.append('piano-mem-mode=adopted')
     args.append(f'native-ufs-root-part={root_part}')
     if data_store_lba is not None:
         args += ['data-persist=2', f'data-store-lba={data_store_lba}']
@@ -272,6 +295,8 @@ def main():
     p.add_argument('--ram-dir', type=Path, help='a RAM build directory: discovers the payloads from build-A-bundled.json')
     p.add_argument('--firmware-dir', type=Path, help=f'firmware to carry (default: {DEFAULT_FIRMWARE})')
     p.add_argument('--profile', type=Path, default=DEFAULT_PROFILE, help='the boot-args profile (default: piano-120hz-v2.toml)')
+    p.add_argument('--mem-mode', choices=('auto', 'adopted', 'standard'), default='auto',
+                   help='memory mode for unixnu.toml: auto detects /chosen/darwinboot-memory-excluded in the ADT (default)')
     p.add_argument('--data-store-lba', type=int, default=None, metavar='N',
                    help='bind the Data store to LBA N (data-persist=2); unset keeps data-persist=0 volatile-safe')
     p.add_argument('--root-part', default=None, metavar='NAME', help='the root image partition (default: macos, or GPT-detected)')
@@ -307,7 +332,6 @@ def main():
         data_store_lba = None
         lba_source = 'none (volatile data-persist=0)'
     linux_root = a.linux_root if a.linux_root is not None else (gpt_info['linux_root'] if gpt_info else 'linux_data')
-    args_line = boot_args(a.profile, root_part, data_store_lba)
 
     sources = {}
     for role, flag in (('kc', a.kc), ('adt', a.adt), ('trust', a.trust), ('seed', a.seed)):
@@ -316,6 +340,12 @@ def main():
     if a.ram_dir:
         for role, path in ram_dir_sources(a.ram_dir).items():
             sources.setdefault(role, path)
+
+    if a.mem_mode == 'auto':
+        resolved_mem_mode = 'adopted' if adt_has_memory_adoption(sources.get('adt')) else 'standard'
+    else:
+        resolved_mem_mode = a.mem_mode
+    args_line = boot_args(a.profile, root_part, data_store_lba, mem_mode=resolved_mem_mode)
 
     esp = a.esp_mount.resolve() if a.esp_mount else None
     root_dir = (esp / ROOT) if esp else None

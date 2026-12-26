@@ -62,18 +62,16 @@ struct Span {
   const char *name;
 };
 
-// Where a published run may lie. Region0: region0-allow.json "allow" (exact). Region1: the three HLOS runs below the window (ABL
-// /memory, docs/hyp-evidence/memory-map-running-dt.txt; RAM-WINDOW.md 1.2), R1's GPU tier.
+// Where a published run may lie. Region0: region0-allow.json "allow" (exact). Region1: the architectural 1 GiB HLOS bank
+// [0x880000000, 0x8c0000000) below the standard XNU window; DarwinBoot 0006 dynamically excludes live UEFI/ABL holes before publishing.
 inline constexpr Span kAllowed[] = {
     {0x89e00000ull, 0x9b000000ull, Region0, UseVideo, 1, "modem"},
     {0x9ee00000ull, 0xa3400000ull, Region0, UseDsp, 1, "pil-tail"},
     {0xe3800000ull, 0xf3800000ull, Region0, UseAny, 2, "cma-block"},
-    {0x880000000ull, 0x8af6fd000ull, Region1, UseGpu, 1, "region1-a"},
-    {0x8b0000000ull, 0x8b5500000ull, Region1, UseGpu, 1, "region1-b"},
-    {0x8b5700000ull, 0x8b7500000ull, Region1, UseGpu, 1, "region1-c"},
+    {0x880000000ull, 0x8c0000000ull, Region1, UseGpu, 1, "region1"},
 };
 
-// Never, whatever the ADT says (region0-allow.json "never", plus region1's undeclared holes). A run touching one is refused whole.
+// Never, whatever the ADT says (region0-allow.json "never"). A run touching one is refused whole.
 inline constexpr Span kNever[] = {
     {0x80000000ull, 0x82800000ull, Region0, UseNone, 0, "gunyah/cpucp/aop/smem/pdp/scandump/pvmfw/global_sync/tz_stat"},
     {0x82800000ull, 0x84a00000ull, Region0, UseNone, 0, "qdss"},
@@ -87,9 +85,6 @@ inline constexpr Span kNever[] = {
     {0xf3800000ull, 0xf8800000ull, Region0, UseNone, 0, "trust_ui_vm"},
     {0xf8800000ull, 0xfc400000ull, Region0, UseNone, 0, "oem_vm + vm-shared"},
     {0xfc400000ull, 0x100000000ull, Region0, UseNone, 0, "splash + cdsp_eva + llcc_lpi"},
-    {0x8af6fd000ull, 0x8b0000000ull, Region1, UseNone, 0, "region1 hole 9 MiB"},
-    {0x8b5500000ull, 0x8b5700000ull, Region1, UseNone, 0, "region1 hole 2 MiB"},
-    {0x8b7500000ull, 0x8c0000000ull, Region1, UseNone, 0, "region1 hole 139 MiB"},
 };
 
 enum State : uint32_t { StateOurs = 1, StateOtherUse = 2, StateRefused = 3 };

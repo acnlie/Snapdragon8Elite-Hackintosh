@@ -573,6 +573,50 @@ class DeployEspTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('build-A-bundled.json', r.stdout + r.stderr)
 
+    def test_mem_mode_auto_detects_adopted_adt_and_allows_explicit_override(self):
+        def _adt_bytes(with_excluded):
+            def prop(name, val):
+                name_b = name.encode('ascii')[:32].ljust(32, b'\x00')
+                pad = (-len(val)) & 3
+                return name_b + struct.pack('<I', len(val)) + val + (b'\x00' * pad)
+            chosen_props = [prop('name', b'chosen\x00')]
+            if with_excluded:
+                chosen_props.append(prop('darwinboot-memory-excluded', b'\x00' * 16))
+            chosen = struct.pack('<II', len(chosen_props), 0) + b''.join(chosen_props)
+            root_props = [prop('name', b'device-tree\x00')]
+            return struct.pack('<II', len(root_props), 1) + b''.join(root_props) + chosen
+
+        adopted_adt = self.base / 'adopted.adt'
+        adopted_adt.write_bytes(_adt_bytes(True))
+        std_adt = self.base / 'standard.adt'
+        std_adt.write_bytes(_adt_bytes(False))
+
+        r_auto_adopted = run_deploy([
+            '--profile', self.profile, '--kc', self.payloads['kc'], '--adt', adopted_adt,
+            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'], '--dry-run'])
+        self.assertEqual(r_auto_adopted.returncode, 0, r_auto_adopted.stderr)
+        self.assertIn('piano-mem-mode=adopted', r_auto_adopted.stdout)
+
+        r_auto_std = run_deploy([
+            '--profile', self.profile, '--kc', self.payloads['kc'], '--adt', std_adt,
+            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'], '--dry-run'])
+        self.assertEqual(r_auto_std.returncode, 0, r_auto_std.stderr)
+        self.assertNotIn('piano-mem-mode=adopted', r_auto_std.stdout)
+
+        r_force_std = run_deploy([
+            '--profile', self.profile, '--kc', self.payloads['kc'], '--adt', adopted_adt,
+            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'],
+            '--mem-mode', 'standard', '--dry-run'])
+        self.assertEqual(r_force_std.returncode, 0, r_force_std.stderr)
+        self.assertNotIn('piano-mem-mode=adopted', r_force_std.stdout)
+
+        r_force_adopted = run_deploy([
+            '--profile', self.profile, '--kc', self.payloads['kc'], '--adt', std_adt,
+            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'],
+            '--mem-mode', 'adopted', '--dry-run'])
+        self.assertEqual(r_force_adopted.returncode, 0, r_force_adopted.stderr)
+        self.assertIn('piano-mem-mode=adopted', r_force_adopted.stdout)
+
     def test_script_source_carries_no_deprecated_naming(self):
         source = DEPLOY_ESP.read_text()
         for banned in ('piano-multiboot', 'SKI-NIGHT'):

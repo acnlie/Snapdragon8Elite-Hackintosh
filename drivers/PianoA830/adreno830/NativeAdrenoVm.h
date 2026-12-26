@@ -101,6 +101,7 @@ extern "C" volatile uint32_t native_adreno_gpu_mem_proc_cap_mib;
  * surface accounting (piano-gpu-mem-unique-surface); the board's probe reads the boot-args, the initial values serve host tests and
  * boot before it. Defined in NativeAdrenoVm.cpp. */
 extern "C" volatile uint32_t native_adreno_gpu_mem_alloc_cap_mib;
+extern "C" volatile uint32_t native_adreno_gpu_mem_global_alloc_cap_mib;
 extern "C" volatile uint32_t native_adreno_gpu_mem_unique_surface;
 extern "C" volatile uint64_t native_adreno_gpu_non_render_wired_bytes;
 extern "C" volatile uint32_t native_adreno_gpu_pt_audit_s;         /* the tick audits the tables every N s (0: only on request) */

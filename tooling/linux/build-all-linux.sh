@@ -27,7 +27,8 @@
 #   CLT_PKG            Optional offline Apple Command Line Tools .pkg for the `sdk` step (default: zero-Apple-ID --fetch-apple-cdn CDN fetch)
 #   MACOS_SDK          Path to MacOSX*.sdk (default: auto-detect $TOOLCHAIN/sdks/MacOSX.sdk, else MacOSX26.1.sdk when present)
 #   REMOVE_AEA         1 (default) removes .aea archives once decrypted plain DMG matches pin
-#   PIANO_RAM_GB       Target tablet RAM tier: 24 (default), 16, or 12
+#   PIANO_RAM_GB       Target tablet RAM tier: 24 (default), 16, 12, 8, or auto (universal 8/12/16/24 GiB)
+#   PIANO_MEM_MODE     adopted (default, HOB-FDT memory adoption) or standard (legacy window + region1 WC pool)
 #   PIANO_DATA_PERSIST 0 (default, volatile safe first boot) or 2 (persistent)
 #   PIANO_TOUCH_CALIBRATION  this unit's touch calibration JSON (the kexts step auto-detects it; BOE/CSOT screens need it)
 #   SUDO               sudo command prefix for APFS mount steps (default: sudo)
@@ -46,7 +47,7 @@ while [ $# -gt 0 ]; do
     --check) CHECK_ONLY=1; shift ;;
     --skip-npu) SKIP_NPU=1; shift ;;
     -h|--help)
-      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) STEPS+=("$1"); shift ;;
   esac
@@ -73,6 +74,10 @@ PIANO_RAM_GB=${PIANO_RAM_GB:-24}
 # PIANO_MEM_MODE=adopted|standard: the reference hardware runs the 22 GiB HOB-FDT adopted window
 # (build-native-image.sh passes --memory-adoption); standard keeps the legacy XNU window.
 PIANO_MEM_MODE=${PIANO_MEM_MODE:-adopted}
+case "$PIANO_MEM_MODE" in
+  adopted|standard) ;;
+  *) echo "Error: PIANO_MEM_MODE must be adopted or standard (got $PIANO_MEM_MODE)" >&2; exit 2 ;;
+esac
 PIANO_DATA_PERSIST=${PIANO_DATA_PERSIST:-0}
 PIANO_CDSP_NPU=${PIANO_CDSP_NPU:-1}
 SUDO=${SUDO:-sudo}
@@ -82,16 +87,21 @@ read -r -a SUDO_CMD <<< "$SUDO"
 
 case "$PIANO_RAM_GB" in
   24) RAM_WINDOW=0x53fe00000 ;;
+  auto) RAM_WINDOW=0x53fe00000 ;;
   16) RAM_WINDOW=0x33fe00000 ;;
   12) RAM_WINDOW=0x200000000 ;;
-  *) echo "Error: PIANO_RAM_GB must be 24, 16, or 12 (got $PIANO_RAM_GB)" >&2; exit 2 ;;
+  8) RAM_WINDOW=0x13fe00000 ;;
+  *) echo "Error: PIANO_RAM_GB must be 24, 16, 12, 8, or auto (got $PIANO_RAM_GB)" >&2; exit 2 ;;
 esac
-# adopted (the reference hardware's 22 GiB HOB-FDT window) overrides the standard baseline above;
-# 12G keeps 0x200000000 in both modes (build-native-image.sh passes --memory-adoption for adopted).
+# adopted (HOB-FDT adopted window) overrides the standard baseline above across all tiers
+# (build-native-image.sh passes --memory-adoption for adopted; auto uses the 22 GiB ceiling and clamps at boot).
 if [ "$PIANO_MEM_MODE" = adopted ]; then
   case "$PIANO_RAM_GB" in
     24) RAM_WINDOW=0x57fe00000 ;;
+    auto) RAM_WINDOW=0x57fe00000 ;;
     16) RAM_WINDOW=0x37fe00000 ;;
+    12) RAM_WINDOW=0x27fe00000 ;;
+    8) RAM_WINDOW=0x17fe00000 ;;
   esac
 fi
 
@@ -192,7 +202,7 @@ step_kernel() {
 }
 
 step_fd() {
-  say "fd (UEFI FD with 21 GiB RAM window ceiling)"
+  say "fd (UEFI FD with 22 GiB universal RAM window ceiling)"
   run env "UNIXNU_RESEARCH=$RESEARCH" python3 scripts/fetch-pins.py
   run env "JOBS=$JOBS" bash tooling/firmware/build-fd.sh
 }
@@ -381,7 +391,8 @@ step_parity() {
 }
 
 step_image() {
-  say "image (120 Hz RAM image, RAM=${PIANO_RAM_GB}G window=${RAM_WINDOW}, persist=${PIANO_DATA_PERSIST})"
+  local ram_tag="$PIANO_RAM_GB"; [ "$ram_tag" != auto ] && ram_tag="${ram_tag}G"
+  say "image (120 Hz RAM image, RAM=${ram_tag} window=${RAM_WINDOW}, persist=${PIANO_DATA_PERSIST})"
   local image_env=(
     "K273_INPUTS=$I"
     "K273_ROOT_PART=$K273_ROOT_PART"
@@ -391,10 +402,33 @@ step_image() {
     "PIANO_PROFILE=${PIANO_PROFILE:-configs/profiles/piano-120hz-v2.toml}"
     "PIANO_METAL_V2_BUNDLE=$D/metal-v2/build-bundle/NativeAdrenoMetalV2.bundle"
   )
-  [ "$PIANO_RAM_GB" = 24 ] && image_env+=("PIANO_EXTRA_RAM=1")
+  if [ "$PIANO_MEM_MODE" = standard ]; then
+    case " ${PIANO_EXTRA_ARGS:-} " in
+      *" piano-mem-mode=adopted "*)
+        echo "Error: PIANO_MEM_MODE=standard conflicts with piano-mem-mode=adopted in PIANO_EXTRA_ARGS" >&2
+        exit 2 ;;
+    esac
+  elif [ "$PIANO_MEM_MODE" = adopted ]; then
+    case " ${PIANO_EXTRA_ARGS:-} " in
+      *" piano-mem-mode=standard "*|*" piano-mem-mode=legacy21g "*)
+        echo "Error: PIANO_MEM_MODE=adopted conflicts with non-adopted piano-mem-mode in PIANO_EXTRA_ARGS" >&2
+        exit 2 ;;
+    esac
+  fi
+  case "$PIANO_RAM_GB" in
+    24|16|12|8|auto) image_env+=("PIANO_EXTRA_RAM=1") ;;
+    *) image_env+=("PIANO_EXTRA_RAM=0") ;;
+  esac
   image_env+=("PIANO_MEM_MODE=$PIANO_MEM_MODE")
+  local extra_prefix=""
   if [ "$PIANO_MEM_MODE" = adopted ]; then
-    image_env+=("PIANO_EXTRA_ARGS=piano-mem-mode=adopted ${PIANO_EXTRA_ARGS:-}")
+    extra_prefix="piano-mem-mode=adopted"
+  fi
+  if [ "$PIANO_RAM_GB" = 8 ]; then
+    extra_prefix="${extra_prefix:+$extra_prefix }data-volatile-mib=1536 data-volatile-reserve-mib=384 vm_compression_limit=786432"
+  fi
+  if [ -n "$extra_prefix" ]; then
+    image_env+=("PIANO_EXTRA_ARGS=$extra_prefix ${PIANO_EXTRA_ARGS:-}")
   fi
   if [ -n "${PIANO_SINGLE_VOLUME_UUID:-}" ]; then
     image_env+=("PIANO_SINGLE_VOLUME_UUID=$PIANO_SINGLE_VOLUME_UUID")

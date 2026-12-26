@@ -10,13 +10,16 @@ command. Dry-run by default: nothing is executed and nothing is written.
 
 Variant table (docs/zh-CN/install.md, docs/testkit/ONE-PACKAGE.md):
 
-    MemTotal >= 18 GiB  -> 24g  (21 GiB window 0x540000000, 3 GiB volatile)
-    MemTotal >= 13 GiB  -> 16g  (13 GiB window 0x340000000, 3 GiB volatile)
-    MemTotal <  13 GiB  -> 12g  ( 8 GiB window 0x200000000, 2 GiB volatile)
+    MemTotal >= 18 GiB  -> 24g  (21/22 GiB window, 3 GiB volatile)
+    MemTotal >= 13 GiB  -> 16g  (13/14 GiB window, 3 GiB volatile)
+    MemTotal >=  9 GiB  -> 12g  ( 8/10 GiB window, 2 GiB volatile)
+    MemTotal <   9 GiB  ->  8g  ( 5/ 6 GiB window, 1.5 GiB volatile)
+    universal package   -> auto (22 GiB ceiling auto-clamped at boot for 8/12/16/24 GiB)
 
 ``fastboot getvar`` is never used for RAM detection. If ``adb`` is missing,
-offline, or fails, the script falls back safely to ``12g`` with a warning,
-or accepts an explicit ``--ram 24|16|12`` override.
+offline, or fails, the script falls back safely to ``12g`` (or an ``auto``
+universal manifest entry when present) with a warning, or accepts an explicit
+``--ram 24|16|12|8|auto`` override.
 
 Manifest format (one entry per variant)::
 
@@ -37,18 +40,22 @@ import subprocess
 import sys
 from pathlib import Path
 
-# MemTotal thresholds in KiB (18 GiB / 13 GiB).
+# MemTotal thresholds in KiB (18 GiB / 13 GiB / 9 GiB).
 KB_18GIB = 18 * 1024 * 1024
 KB_13GIB = 13 * 1024 * 1024
+KB_9GIB = 9 * 1024 * 1024
 
 VARIANTS = {
     "24g": {"window": "0x540000000", "volatile_mib": 3072, "min_kb": KB_18GIB},
     "16g": {"window": "0x340000000", "volatile_mib": 3072, "min_kb": KB_13GIB},
-    "12g": {"window": "0x200000000", "volatile_mib": 2048, "min_kb": 0},
+    "12g": {"window": "0x200000000", "volatile_mib": 2048, "min_kb": KB_9GIB},
+    "8g": {"window": "0x17fe00000", "volatile_mib": 1536, "min_kb": 0},
+    "auto": {"window": "0x57fe00000", "volatile_mib": 3072, "min_kb": 0},
 }
 
 RAM_ALIASES = {"24": "24g", "24g": "24g", "16": "16g", "16g": "16g",
-               "12": "12g", "12g": "12g"}
+               "12": "12g", "12g": "12g", "8": "8g", "8g": "8g",
+               "auto": "auto"}
 
 
 def parse_meminfo_kb(text):
@@ -72,7 +79,9 @@ def select_variant_for_kb(kb):
         return "24g"
     if kb >= KB_13GIB:
         return "16g"
-    return "12g"
+    if kb >= KB_9GIB:
+        return "12g"
+    return "8g"
 
 
 def detect_ram_kb(runner=None, which=None):
@@ -141,9 +150,14 @@ def verify_manifest_entry(package_dir, entry):
 
 
 def find_variant_entry(manifest, variant):
-    for entry in manifest.get("variants", []):
+    variants = manifest.get("variants", [])
+    for entry in variants:
         if entry.get("ram") == variant or entry.get("ram") == variant.rstrip("g"):
             return entry
+    if variant != "auto":
+        for entry in variants:
+            if entry.get("ram") == "auto":
+                return entry
     raise SystemExit(f"no manifest entry for variant {variant!r}")
 
 
@@ -151,8 +165,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--ram", metavar="24|16|12",
-                    help="force a variant instead of auto-detecting via adb")
+    ap.add_argument("--ram", metavar="24|16|12|8|auto",
+                    help="force a variant (or universal auto image) instead of auto-detecting via adb")
     ap.add_argument("--package-dir", metavar="DIR", default=".",
                     help="package directory containing manifest.json (default: .)")
     ap.add_argument("--execute", action="store_true",
@@ -163,12 +177,13 @@ def main(argv=None) -> int:
     if args.ram:
         variant = RAM_ALIASES.get(args.ram.lower())
         if variant is None:
-            ap.error(f"--ram must be 24, 16 or 12 (got {args.ram!r})")
+            ap.error(f"--ram must be 24, 16, 12, 8 or auto (got {args.ram!r})")
     else:
         kb, warning = detect_ram_kb()
         if warning:
             print(f"WARNING: {warning}; falling back to the safe 12g variant "
-                  "(8 GiB window). Use --ram 24|16|12 to override.", file=sys.stderr)
+                  "(or universal auto entry when present). Use --ram 24|16|12|8|auto to override.",
+                  file=sys.stderr)
             variant = "12g"
         else:
             variant = select_variant_for_kb(kb)
